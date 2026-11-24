@@ -4,5 +4,8 @@
 EditorBuildSettings:
   m_ObjectHideFlags: 0
   serializedVersion: 2
-  m_Scenes: []
+  m_Scenes:
+  - enabled: 1
+    path: Assets/Scenes/NewMap.unity
+    guid: ed422ba1b9fc6b944b90a12fb9b1835c
   m_configObjects: {}

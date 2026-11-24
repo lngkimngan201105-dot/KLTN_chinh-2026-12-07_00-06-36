@@ -1,699 +1,543 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
-/// <summary>
-/// Automatically enables lightweight city traffic for the cars already placed in
-/// the Cartoon City Demonstration scene. Nothing has to be assigned in the Inspector.
-/// </summary>
-public static class DemoTrafficBootstrap
+[DisallowMultipleComponent]
+public sealed class DemoTrafficSystem : MonoBehaviour
 {
     private static readonly HashSet<string> VehicleNames = new HashSet<string>(StringComparer.Ordinal)
     {
-        "Car_06",
-        "Car_13",
-        "Car_16",
-        "Car_19",
-        "Futuristic_Car_1",
-        "Van"
+        "Car_06", "Car_13", "Car_16", "Car_19", "Futuristic_Car_1", "Van"
     };
 
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    private static void EnableTraffic()
+    private readonly List<VehicleVisual> vehicles = new List<VehicleVisual>();
+    private readonly CityTrafficFlow flow = new CityTrafficFlow();
+
+    private void Start()
     {
-        Scene scene = SceneManager.GetActiveScene();
-        if (!scene.IsValid())
+        foreach (Transform child in GetComponentsInChildren<Transform>())
         {
-            return;
+            if (VehicleNames.Contains(child.name)) AddVehicle(child);
+        }
+    }
+
+    private void AddVehicle(Transform body)
+    {
+        var wheels = new List<Transform>(4);
+        foreach (Transform child in body.GetComponentsInChildren<Transform>())
+        {
+            if (child != body && child.name.IndexOf("Wheel", StringComparison.OrdinalIgnoreCase) >= 0)
+                wheels.Add(child);
+        }
+        if (wheels.Count == 0) return;
+
+        // Project model and wheel bounds into the vehicle's forward/right axes, in world units.
+        Vector3 minimum = Vector3.zero;
+        Vector3 maximum = Vector3.zero;
+        Quaternion inverseRotation = Quaternion.Inverse(body.rotation);
+        foreach (Renderer renderer in body.GetComponentsInChildren<Renderer>())
+        {
+            Bounds local = renderer.localBounds;
+            for (int corner = 0; corner < 8; corner++)
+            {
+                Vector3 vertex = local.center + Vector3.Scale(local.extents, new Vector3(
+                    (corner & 1) == 0 ? -1 : 1, (corner & 2) == 0 ? -1 : 1, (corner & 4) == 0 ? -1 : 1));
+                Vector3 offset = inverseRotation * (renderer.transform.TransformPoint(vertex) - body.position);
+                minimum = Vector3.Min(minimum, offset);
+                maximum = Vector3.Max(maximum, offset);
+            }
         }
 
-        foreach (GameObject root in scene.GetRootGameObjects())
+        Vector3 position = body.position;
+        var car = flow.Add(new Vector2(position.x, position.z), new Vector2(body.forward.x, body.forward.z),
+            maximum.z, -minimum.z, Mathf.Max(-minimum.x, maximum.x));
+
+        Renderer wheelRenderer = wheels[0].GetComponentInChildren<Renderer>();
+        float wheelRadius = wheelRenderer != null ? Mathf.Max(0.1f, wheelRenderer.bounds.extents.y) : 0.38f;
+        var vehicle = new VehicleVisual(body, wheels, wheelRadius, car);
+        vehicles.Add(vehicle);
+        vehicle.Apply(0f);
+    }
+
+    private void FixedUpdate()
+    {
+        for (int index = vehicles.Count - 1; index >= 0; index--)
         {
-            // The asset also contains a static showroom named "Overview". Only cars
-            // under the city demonstration are intended to become traffic.
-            if (!string.Equals(root.name, "Demonstration", StringComparison.Ordinal))
+            VehicleVisual vehicle = vehicles[index];
+            if (vehicle.Body != null && vehicle.Body.gameObject.activeInHierarchy) continue;
+
+            flow.Remove(vehicle.Car);
+            vehicles.RemoveAt(index);
+        }
+
+        flow.Step(Time.fixedDeltaTime);
+        foreach (VehicleVisual vehicle in vehicles) vehicle.Apply(vehicle.Car.Travelled);
+    }
+
+    private sealed class VehicleVisual
+    {
+        internal readonly Transform Body;
+        internal readonly CityTrafficFlow.Car Car;
+
+        private readonly List<Transform> wheels;
+        private readonly float wheelRadius;
+        private readonly float height;
+
+        internal VehicleVisual(Transform body, List<Transform> wheels, float radius, CityTrafficFlow.Car car)
+        {
+            Body = body;
+            Car = car;
+            this.wheels = wheels;
+            wheelRadius = radius;
+            height = body.position.y;
+        }
+
+        internal void Apply(float travelled)
+        {
+            Body.SetPositionAndRotation(new Vector3(Car.Position.x, height, Car.Position.y),
+                Quaternion.LookRotation(new Vector3(Car.Heading.x, 0f, Car.Heading.y)));
+            float wheelRotation = travelled / wheelRadius * Mathf.Rad2Deg;
+            foreach (Transform wheel in wheels) wheel.Rotate(Vector3.right, wheelRotation, Space.Self);
+        }
+    }
+}
+
+// Fixed centerlines in NewMap. The perimeter lanes retain their original directions
+// and coordinates. The interior loops share those lanes only at controlled junctions.
+internal sealed class CityTrafficFlow
+{
+    private const float BumperGap = 1.2f;
+    private const float StopLineGap = 0.8f;
+    private const float ApproachDistance = 7f;
+    private const float Braking = 5f;
+    private const float Acceleration = 2.5f;
+
+    private readonly List<Car> cars = new List<Car>(24);
+    private readonly Junction[] junctions =
+    {
+        new Junction(-7.5f, 67.5f, 13.5f, 7.5f),
+        new Junction(-7.5f, -67.5f, 13.5f, 7.5f),
+        new Junction(-52.5f, 22.5f, 8.5f, 12.5f),
+        new Junction(-7.5f, 22.5f, 8.5f, 12.5f)
+    };
+    private readonly Route outer;
+    private readonly Route inner;
+    private readonly Route centralNorth;
+    private readonly Route centralSouth;
+    private readonly Route westConnector;
+
+    private int stepNumber;
+    private float signalTime;
+
+    internal CityTrafficFlow()
+    {
+        outer = new Route("Perimeter counter-clockwise", junctions,
+            new Vector2(54, -69), new Vector2(54, 69), new Vector2(-54, 69), new Vector2(-54, -69));
+        inner = new Route("Perimeter clockwise", junctions,
+            new Vector2(-50, -65), new Vector2(-50, 65), new Vector2(50, 65), new Vector2(50, -65));
+        centralNorth = new Route("Central north", junctions,
+            new Vector2(-54, -69), new Vector2(-5.85f, -69), new Vector2(-5.85f, 69), new Vector2(-54, 69));
+        centralSouth = new Route("Central south", junctions,
+            new Vector2(-50, -65), new Vector2(-50, 65), new Vector2(-10.8f, 65), new Vector2(-10.8f, -65));
+        westConnector = new Route("West connector", junctions,
+            new Vector2(-54, -69), new Vector2(-5.85f, -69), new Vector2(-5.85f, 24.05f), new Vector2(-54, 24.05f));
+    }
+
+    internal Car Add(Vector2 position, Vector2 heading, float front, float rear, float halfWidth)
+    {
+        Route route;
+        float start;
+        if (Mathf.Abs(position.x) >= 44f || Mathf.Abs(position.y) >= 60f)
+        {
+            float outerError = outer.Project(position, heading, out float outerStart);
+            float innerError = inner.Project(position, heading, out float innerStart);
+            route = outerError <= innerError ? outer : inner;
+            start = outerError <= innerError ? outerStart : innerStart;
+        }
+        else
+        {
+            route = Mathf.Abs(heading.x) > Mathf.Abs(heading.y) ? westConnector
+                : heading.y > 0f ? centralNorth : centralSouth;
+            route.Project(position, heading, out start);
+        }
+
+        int seed = (Mathf.RoundToInt(position.x * 10f) * 397 ^ Mathf.RoundToInt(position.y * 10f)) & int.MaxValue;
+        var car = new Car(route, front, rear, halfWidth, 5.5f + (seed % 26) * 0.1f);
+
+        // Normalize authored spawns once, before the first traffic tick. Approach from
+        // behind the line if a prefab starts in the junction or shares its spawn space.
+        for (float moved = 0f; moved < route.Length; moved += 0.5f)
+        {
+            car.Place(start - moved);
+            if (OutsideJunctions(car) && IsClear(car, car.Box, 0.5f)) break;
+        }
+
+        cars.Add(car);
+        return car;
+    }
+
+    internal void Remove(Car car)
+    {
+        if (car.Reservation != null) car.Reservation.Junction.Owner = null;
+        cars.Remove(car);
+    }
+
+    internal void Step(float deltaTime)
+    {
+        stepNumber++;
+        signalTime = (signalTime + deltaTime) % 24f;
+
+        // Establish waiting order before granting any reservation this tick.
+        foreach (Car car in cars)
+        {
+            car.Travelled = 0f;
+            car.FollowingGap = FollowingGap(car);
+            if (car.Reservation != null) continue;
+
+            Pass next = car.Route.NextPass(car.Distance, out float entryDistance);
+            car.StopGap = entryDistance - car.Front - StopLineGap;
+            Pass approach = car.StopGap <= ApproachDistance ? next : null;
+            if (car.Approach != approach)
             {
-                continue;
+                car.Approach = approach;
+                car.WaitStarted = stepNumber;
             }
+        }
 
-            Transform[] transforms = root.GetComponentsInChildren<Transform>(true);
-            DemoTrafficCoordinator.RegisterSignals(transforms);
+        foreach (Junction junction in junctions)
+        {
+            if (junction.Owner != null) continue;
 
-            foreach (Transform candidate in transforms)
+            Car first = null;
+            foreach (Car car in cars)
             {
-                if (!VehicleNames.Contains(candidate.name)
-                    || !HasWheelChildren(candidate))
-                {
+                Pass pass = car.Approach;
+                if (car.Reservation != null || pass == null || pass.Junction != junction
+                    || (first != null && car.WaitStarted >= first.WaitStarted)
+                    || !Green(pass.Incoming, signalTime)
+                    || car.FollowingGap - BumperGap < car.StopGap - 0.05f
+                    || !ExitIsClear(car, pass))
                     continue;
-                }
 
-                DemoTrafficVehicle vehicle = candidate.GetComponent<DemoTrafficVehicle>();
-                if (vehicle == null)
-                {
-                    vehicle = candidate.gameObject.AddComponent<DemoTrafficVehicle>();
-                }
-
-                // Give the cars small deterministic speed differences so the traffic
-                // does not look synchronized while remaining reproducible.
-                int seed = Mathf.Abs(
-                    Mathf.RoundToInt(candidate.position.x * 10f) * 397
-                    ^ Mathf.RoundToInt(candidate.position.z * 10f));
-                vehicle.TopSpeed = 5.5f + (seed % 26) * 0.1f;
-            }
-        }
-    }
-
-    private static bool HasWheelChildren(Transform candidate)
-    {
-        Transform[] children = candidate.GetComponentsInChildren<Transform>(true);
-        foreach (Transform child in children)
-        {
-            if (child != candidate
-                && child.name.IndexOf("Wheel", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-}
-
-/// <summary>
-/// Runs a synchronized two-axis traffic-light cycle for the static traffic-light
-/// props in the demo city. Cars query this coordinator for the nearest stop line.
-/// </summary>
-public static class DemoTrafficCoordinator
-{
-    public enum SignalState { Green, Yellow, Red }
-
-    private const float GreenDuration = 8f;
-    private const float YellowDuration = 2f;
-    private const float AllRedDuration = 2f;
-    private const float HalfCycleDuration = GreenDuration + YellowDuration + AllRedDuration;
-    private const float FullCycleDuration = HalfCycleDuration * 2f;
-
-    private static readonly List<Vector3> SignalPositions = new List<Vector3>(64);
-
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    private static void ResetStatics()
-    {
-        SignalPositions.Clear();
-    }
-
-    public static void RegisterSignals(IReadOnlyList<Transform> sceneTransforms)
-    {
-        foreach (Transform sceneTransform in sceneTransforms)
-        {
-            if (sceneTransform.name.StartsWith("traffic_light_", StringComparison.OrdinalIgnoreCase))
-            {
-                SignalPositions.Add(sceneTransform.position);
-            }
-        }
-    }
-
-    public static SignalState GetState(Vector3 travelDirection)
-    {
-        bool northSouthApproach = Mathf.Abs(travelDirection.z) >= Mathf.Abs(travelDirection.x);
-        float cycleTime = Mathf.Repeat(Time.timeSinceLevelLoad, FullCycleDuration);
-
-        if (cycleTime < GreenDuration)
-        {
-            return northSouthApproach ? SignalState.Green : SignalState.Red;
-        }
-
-        if (cycleTime < GreenDuration + YellowDuration)
-        {
-            return northSouthApproach ? SignalState.Yellow : SignalState.Red;
-        }
-
-        if (cycleTime < HalfCycleDuration)
-        {
-            return SignalState.Red;
-        }
-
-        float secondPhaseTime = cycleTime - HalfCycleDuration;
-        if (secondPhaseTime < GreenDuration)
-        {
-            return northSouthApproach ? SignalState.Red : SignalState.Green;
-        }
-
-        if (secondPhaseTime < GreenDuration + YellowDuration)
-        {
-            return northSouthApproach ? SignalState.Red : SignalState.Yellow;
-        }
-
-        return SignalState.Red;
-    }
-
-    public static bool TryGetStopLineDistance(
-        Vector3 vehiclePosition,
-        Vector3 travelDirection,
-        float detectionDistance,
-        float lateralRange,
-        float stopLineOffset,
-        out float stopLineDistance)
-    {
-        stopLineDistance = float.PositiveInfinity;
-        if (GetState(travelDirection) == SignalState.Green)
-        {
-            return false;
-        }
-
-        Vector3 forward = Vector3.ProjectOnPlane(travelDirection, Vector3.up).normalized;
-        if (forward.sqrMagnitude < 0.5f)
-        {
-            return false;
-        }
-
-        Vector3 right = Vector3.Cross(Vector3.up, forward);
-        foreach (Vector3 signalPosition in SignalPositions)
-        {
-            Vector3 toSignal = signalPosition - vehiclePosition;
-            if (Mathf.Abs(toSignal.y) > 4f)
-            {
-                continue;
+                first = car;
             }
 
-            Vector3 planarOffset = Vector3.ProjectOnPlane(toSignal, Vector3.up);
-            float forwardDistance = Vector3.Dot(planarOffset, forward);
-            float lateralDistance = Mathf.Abs(Vector3.Dot(planarOffset, right));
+            if (first == null) continue;
+            Pass reservation = first.Approach;
+            first.Reservation = reservation;
+            first.Approach = null;
+            first.ClearanceRemaining = first.Route.Forward(first.Distance, reservation.Exit) + first.Rear + StopLineGap;
+            junction.Owner = first;
+        }
 
-            // Once the front of a car has crossed a signal pole, it owns the
-            // intersection long enough to clear it. Do not let a phase change
-            // make it brake for a second pole on the far side of the junction.
-            if (forwardDistance <= 0f
-                && forwardDistance >= -8f
-                && lateralDistance <= lateralRange)
-            {
+        foreach (Car car in cars) Move(car, deltaTime);
+    }
+
+    private static bool Green(Vector2 direction, float time)
+    {
+        // Same 8s green, 2s yellow, 2s all red on each axis as the previous signals.
+        bool northSouth = Mathf.Abs(direction.y) >= Mathf.Abs(direction.x);
+        return northSouth ? time < 8f : time >= 12f && time < 20f;
+    }
+
+    private static bool OutsideJunctions(Car car)
+    {
+        foreach (Pass pass in car.Route.Passes)
+        {
+            float fromEntry = car.Route.Forward(pass.Entry, car.Distance);
+            if (fromEntry <= pass.Exit - pass.Entry + car.Rear + StopLineGap
+                || car.Route.Forward(car.Distance, pass.Entry) < car.Front + StopLineGap)
                 return false;
-            }
-
-            if (forwardDistance <= 0f
-                || forwardDistance > detectionDistance
-                || lateralDistance > lateralRange)
-            {
-                continue;
-            }
-
-            float candidateDistance = Mathf.Max(0f, forwardDistance - stopLineOffset);
-            stopLineDistance = Mathf.Min(stopLineDistance, candidateDistance);
         }
-
-        return !float.IsPositiveInfinity(stopLineDistance);
-    }
-}
-
-[DisallowMultipleComponent]
-public sealed class DemoTrafficVehicle : MonoBehaviour
-{
-    private static readonly List<DemoTrafficVehicle> ActiveVehicles = new List<DemoTrafficVehicle>(48);
-
-    [Header("Movement")]
-    [SerializeField, Min(0.1f)] private float topSpeed = 6.5f;
-    [SerializeField, Min(0.1f)] private float acceleration = 2.5f;
-    [SerializeField, Min(0.1f)] private float braking = 7f;
-    [SerializeField, Min(10f)] private float steeringSpeed = 75f;
-    [SerializeField, Min(0.5f)] private float waypointReachDistance = 2.5f;
-    [SerializeField, Min(0.5f)] private float laneLookAhead = 5f;
-    [SerializeField, Min(0.5f)] private float maximumLaneDeviation = 4f;
-
-    [Header("Traffic Sensor")]
-    [SerializeField, Min(0.5f)] private float sensorDistance = 16f;
-    [SerializeField, Min(0.1f)] private float stopDistance = 3f;
-    [SerializeField, Min(0.5f)] private float laneWidth = 2.6f;
-    [SerializeField, Min(0.5f)] private float collisionRadius = 2.4f;
-
-    [Header("Traffic Lights")]
-    [SerializeField, Min(2f)] private float signalDetectionDistance = 14f;
-    [SerializeField, Min(1f)] private float signalLateralRange = 5.5f;
-    [SerializeField, Min(0.5f)] private float signalStopLineOffset = 2.5f;
-    [SerializeField, Min(0.1f)] private float signalBrakingDistance = 7f;
-
-    [Header("City Loop")]
-    [SerializeField] private float cityMinimum = -72f;
-    [SerializeField] private float cityMaximum = 72f;
-    [SerializeField, Min(0f)] private float wrapMargin = 2f;
-
-    private readonly List<Transform> wheels = new List<Transform>(4);
-    private readonly List<Vector3> routePoints = new List<Vector3>(8);
-
-    private Vector3 travelDirection;
-    private float currentSpeed;
-    private float movementStartTime;
-    private float wheelRadius = 0.38f;
-    private int currentWaypoint;
-
-    public float TopSpeed
-    {
-        get => topSpeed;
-        set => topSpeed = Mathf.Max(0.1f, value);
-    }
-
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    private static void ResetVehicleRegistry()
-    {
-        ActiveVehicles.Clear();
-    }
-
-    private void Awake()
-    {
-        travelDirection = Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
-        if (travelDirection.sqrMagnitude < 0.5f)
-        {
-            travelDirection = Vector3.forward;
-        }
-
-        CollectWheels();
-        BuildRoadRoute();
-        currentSpeed = 0f;
-
-        int startSeed = Mathf.Abs(
-            Mathf.RoundToInt(transform.position.x * 10f) * 397
-            ^ Mathf.RoundToInt(transform.position.z * 10f));
-        movementStartTime = Time.timeSinceLevelLoad + (startSeed % 61) * 0.1f;
-    }
-
-    private void OnEnable()
-    {
-        if (!ActiveVehicles.Contains(this))
-        {
-            ActiveVehicles.Add(this);
-        }
-    }
-
-    private void OnDisable()
-    {
-        ActiveVehicles.Remove(this);
-    }
-
-    private void Update()
-    {
-        if (Time.timeSinceLevelLoad < movementStartTime)
-        {
-            return;
-        }
-
-        UpdateSteering();
-
-        float targetSpeed = CalculateAllowedSpeed();
-        float rate = targetSpeed < currentSpeed ? braking : acceleration;
-        currentSpeed = Mathf.MoveTowards(currentSpeed, targetSpeed, rate * Time.deltaTime);
-
-        float distance = currentSpeed * Time.deltaTime;
-        Vector3 proposedPosition = transform.position + travelDirection * distance;
-        if (IsPositionClear(proposedPosition, collisionRadius))
-        {
-            transform.position = proposedPosition;
-            SpinWheels(distance);
-        }
-        else
-        {
-            currentSpeed = Mathf.MoveTowards(currentSpeed, 0f, braking * Time.deltaTime);
-        }
-
-        if (routePoints.Count == 0)
-        {
-            WrapAtCityEdge();
-        }
-    }
-
-    private void BuildRoadRoute()
-    {
-        Vector3 position = transform.position;
-
-        // Vehicles on the outer ring use the closed road route below. Vehicles
-        // inside the city keep their authored road direction and use edge
-        // wrapping, which lets every placed car move without cutting across
-        // buildings to reach the outer ring.
-        if (Mathf.Abs(position.x) < 44f && Mathf.Abs(position.z) < 60f)
-        {
-            return;
-        }
-
-        float y = position.y;
-        Vector3[] counterClockwiseLane =
-        {
-            new Vector3(46f, y, 69f),
-            new Vector3(-46f, y, 69f),
-            new Vector3(-54f, y, 61f),
-            new Vector3(-54f, y, -61f),
-            new Vector3(-46f, y, -69f),
-            new Vector3(46f, y, -69f),
-            new Vector3(54f, y, -61f),
-            new Vector3(54f, y, 61f)
-        };
-
-        Vector3[] clockwiseLane =
-        {
-            new Vector3(-42f, y, 65f),
-            new Vector3(42f, y, 65f),
-            new Vector3(50f, y, 57f),
-            new Vector3(50f, y, -57f),
-            new Vector3(42f, y, -65f),
-            new Vector3(-42f, y, -65f),
-            new Vector3(-50f, y, -57f),
-            new Vector3(-50f, y, 57f)
-        };
-
-        float counterClockwiseScore = FindBestSegment(
-            counterClockwiseLane, position, travelDirection, out int counterClockwiseTarget);
-        float clockwiseScore = FindBestSegment(
-            clockwiseLane, position, travelDirection, out int clockwiseTarget);
-
-        if (counterClockwiseScore <= clockwiseScore)
-        {
-            routePoints.AddRange(counterClockwiseLane);
-            currentWaypoint = counterClockwiseTarget;
-        }
-        else
-        {
-            routePoints.AddRange(clockwiseLane);
-            currentWaypoint = clockwiseTarget;
-        }
-    }
-
-    private static float FindBestSegment(
-        IReadOnlyList<Vector3> points,
-        Vector3 position,
-        Vector3 direction,
-        out int targetWaypoint)
-    {
-        float bestScore = float.PositiveInfinity;
-        targetWaypoint = 0;
-
-        for (int index = 0; index < points.Count; index++)
-        {
-            int nextIndex = (index + 1) % points.Count;
-            Vector3 start = points[index];
-            Vector3 end = points[nextIndex];
-            Vector3 segment = end - start;
-            float segmentLengthSquared = segment.sqrMagnitude;
-            if (segmentLengthSquared < 0.001f)
-            {
-                continue;
-            }
-
-            float projection = Mathf.Clamp01(Vector3.Dot(position - start, segment) / segmentLengthSquared);
-            Vector3 closestPoint = start + segment * projection;
-            float distance = Vector3.Distance(position, closestPoint);
-            float alignment = Vector3.Dot(segment.normalized, direction);
-            float score = distance + (1f - alignment) * 20f;
-
-            if (score < bestScore)
-            {
-                bestScore = score;
-                targetWaypoint = nextIndex;
-            }
-        }
-
-        return bestScore;
-    }
-
-    private void UpdateSteering()
-    {
-        if (routePoints.Count == 0)
-        {
-            return;
-        }
-
-        AdvancePastReachedWaypoints();
-
-        int previousWaypoint = PreviousWaypointIndex(currentWaypoint);
-        Vector3 segmentStart = routePoints[previousWaypoint];
-        Vector3 segmentEnd = routePoints[currentWaypoint];
-        Vector3 segment = Vector3.ProjectOnPlane(segmentEnd - segmentStart, Vector3.up);
-        float segmentLength = segment.magnitude;
-
-        if (segmentLength < 0.001f)
-        {
-            currentWaypoint = (currentWaypoint + 1) % routePoints.Count;
-            return;
-        }
-
-        Vector3 segmentDirection = segment / segmentLength;
-        Vector3 planarPosition = new Vector3(transform.position.x, segmentStart.y, transform.position.z);
-        float distanceAlongSegment = Vector3.Dot(planarPosition - segmentStart, segmentDirection);
-        float targetDistance = Mathf.Clamp(distanceAlongSegment + laneLookAhead, 0f, segmentLength);
-        Vector3 target = segmentStart + segmentDirection * targetDistance;
-
-        // A vehicle can be pushed aside by another collider. In that case, aim at
-        // the closest point on the lane first instead of cutting across the city.
-        Vector3 closestPoint = segmentStart
-            + segmentDirection * Mathf.Clamp(distanceAlongSegment, 0f, segmentLength);
-        float laneDeviation = Vector3.Distance(planarPosition, closestPoint);
-        if (laneDeviation > maximumLaneDeviation)
-        {
-            target = closestPoint;
-        }
-
-        Vector3 toTarget = Vector3.ProjectOnPlane(target - transform.position, Vector3.up);
-
-        if (toTarget.sqrMagnitude < 0.001f)
-        {
-            return;
-        }
-
-        Quaternion desiredRotation = Quaternion.LookRotation(toTarget.normalized, Vector3.up);
-        transform.rotation = Quaternion.RotateTowards(
-            transform.rotation,
-            desiredRotation,
-            steeringSpeed * Time.deltaTime);
-        travelDirection = Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
-    }
-
-    private void AdvancePastReachedWaypoints()
-    {
-        // Distance-only waypoint checks are unreliable: a fast vehicle can skip
-        // the small arrival circle between two frames and keep steering backwards.
-        // Also accept a waypoint once the vehicle crosses its perpendicular plane.
-        for (int checkedWaypoints = 0; checkedWaypoints < routePoints.Count; checkedWaypoints++)
-        {
-            int previousWaypoint = PreviousWaypointIndex(currentWaypoint);
-            Vector3 start = routePoints[previousWaypoint];
-            Vector3 end = routePoints[currentWaypoint];
-            Vector3 segment = Vector3.ProjectOnPlane(end - start, Vector3.up);
-            Vector3 toEnd = Vector3.ProjectOnPlane(transform.position - end, Vector3.up);
-
-            bool isCloseEnough = toEnd.magnitude <= waypointReachDistance;
-            bool hasPassedEnd = segment.sqrMagnitude > 0.001f
-                && Vector3.Dot(toEnd, segment.normalized) >= 0f;
-
-            if (!isCloseEnough && !hasPassedEnd)
-            {
-                break;
-            }
-
-            currentWaypoint = (currentWaypoint + 1) % routePoints.Count;
-        }
-    }
-
-    private int PreviousWaypointIndex(int waypointIndex)
-    {
-        return (waypointIndex - 1 + routePoints.Count) % routePoints.Count;
-    }
-
-    private float CalculateAllowedSpeed()
-    {
-        float allowedSpeed = CalculateVehicleFollowingSpeed();
-
-        if (DemoTrafficCoordinator.TryGetStopLineDistance(
-                transform.position,
-                travelDirection,
-                signalDetectionDistance,
-                signalLateralRange,
-                signalStopLineOffset,
-                out float signalDistance))
-        {
-            float signalSpeedRatio = Mathf.InverseLerp(0.15f, signalBrakingDistance, signalDistance);
-            allowedSpeed = Mathf.Min(allowedSpeed, topSpeed * signalSpeedRatio);
-        }
-
-        return allowedSpeed;
-    }
-
-    private float CalculateVehicleFollowingSpeed()
-    {
-        float allowedSpeed = topSpeed;
-        Vector3 right = Vector3.Cross(Vector3.up, travelDirection);
-
-        foreach (DemoTrafficVehicle other in ActiveVehicles)
-        {
-            if (other == null || other == this || !other.isActiveAndEnabled)
-            {
-                continue;
-            }
-
-            Vector3 offset = Vector3.ProjectOnPlane(
-                other.transform.position - transform.position, Vector3.up);
-            float centerDistance = offset.magnitude;
-            if (centerDistance < 0.001f)
-            {
-                return 0f;
-            }
-
-            float forwardDistance = Vector3.Dot(offset, travelDirection);
-            float lateralDistance = Mathf.Abs(Vector3.Dot(offset, right));
-            float alignment = Vector3.Dot(travelDirection, other.travelDirection);
-
-            // Same-lane following. The gap grows with speed, so a moving queue
-            // remains visibly separated instead of compressing bumper-to-bumper.
-            if (alignment > 0.65f
-                && forwardDistance > 0f
-                && forwardDistance < sensorDistance
-                && lateralDistance < laneWidth)
-            {
-                float bodyClearance = Mathf.Max(0f, forwardDistance - 4.2f);
-                float dynamicStopDistance = stopDistance + currentSpeed * 0.55f;
-                float followRatio = Mathf.InverseLerp(
-                    dynamicStopDistance,
-                    sensorDistance,
-                    bodyClearance);
-                allowedSpeed = Mathf.Min(allowedSpeed, topSpeed * followRatio);
-            }
-
-            // Crossing traffic gets a deterministic priority. This prevents the
-            // symmetric "everybody stops" deadlock and also prevents two cars
-            // entering the same physical space at an intersection.
-            if (alignment < 0.55f
-                && centerDistance < 6.5f
-                && forwardDistance > -1.2f
-                && lateralDistance < 5f
-                && MustYieldTo(other))
-            {
-                allowedSpeed = 0f;
-            }
-        }
-
-        return allowedSpeed;
-    }
-
-    private bool MustYieldTo(DemoTrafficVehicle other)
-    {
-        DemoTrafficCoordinator.SignalState mySignal = DemoTrafficCoordinator.GetState(travelDirection);
-        DemoTrafficCoordinator.SignalState otherSignal = DemoTrafficCoordinator.GetState(other.travelDirection);
-
-        if (mySignal != DemoTrafficCoordinator.SignalState.Green
-            && otherSignal == DemoTrafficCoordinator.SignalState.Green)
-        {
-            return true;
-        }
-
-        if (mySignal == DemoTrafficCoordinator.SignalState.Green
-            && otherSignal != DemoTrafficCoordinator.SignalState.Green)
-        {
-            return false;
-        }
-
-        return GetInstanceID() > other.GetInstanceID();
-    }
-
-    private bool IsPositionClear(Vector3 proposedPosition, float minimumDistance)
-    {
-        foreach (DemoTrafficVehicle other in ActiveVehicles)
-        {
-            if (other == null || other == this || !other.isActiveAndEnabled)
-            {
-                continue;
-            }
-
-            Vector3 separation = Vector3.ProjectOnPlane(
-                proposedPosition - other.transform.position, Vector3.up);
-            if (separation.sqrMagnitude < minimumDistance * minimumDistance)
-            {
-                return false;
-            }
-        }
-
         return true;
     }
 
-    private void CollectWheels()
+    private bool ExitIsClear(Car car, Pass pass)
     {
-        wheels.Clear();
-        Transform[] children = GetComponentsInChildren<Transform>(true);
-        foreach (Transform child in children)
+        // Reserve enough outbound space for the whole vehicle and its following gap.
+        float clearance = car.Rear + StopLineGap;
+        for (float offset = 0f; offset < clearance; offset += 0.75f)
         {
-            if (child != transform
-                && child.name.IndexOf("Wheel", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                wheels.Add(child);
-            }
+            car.Route.Sample(pass.Exit + offset, out Vector2 position, out Vector2 heading);
+            if (!IsClear(car, car.GetBox(position, heading), BumperGap)) return false;
         }
 
-        if (wheels.Count > 0)
+        car.Route.Sample(pass.Exit + clearance, out Vector2 end, out Vector2 direction);
+        return IsClear(car, car.GetBox(end, direction), BumperGap);
+    }
+
+    private float FollowingGap(Car car)
+    {
+        float nearest = float.PositiveInfinity;
+        Box box = car.Box;
+        Vector2 right = new Vector2(box.Axis.y, -box.Axis.x);
+        foreach (Car other in cars)
         {
-            Renderer wheelRenderer = wheels[0].GetComponentInChildren<Renderer>();
-            if (wheelRenderer != null)
-            {
-                wheelRadius = Mathf.Max(0.1f, wheelRenderer.bounds.extents.y);
-            }
+            if (other == car || Vector2.Dot(car.Heading, other.Heading) < 0.7f) continue;
+
+            Box ahead = other.Box;
+            Vector2 offset = ahead.Center - box.Center;
+            float forward = Vector2.Dot(offset, box.Axis);
+            if (forward <= 0f || forward > 20f
+                || Mathf.Abs(Vector2.Dot(offset, right)) >= box.Width + ahead.ExtentOn(right) + 0.15f)
+                continue;
+
+            nearest = Mathf.Min(nearest, forward - box.Length - ahead.ExtentOn(box.Axis));
+        }
+        return nearest;
+    }
+
+    private void Move(Car car, float deltaTime)
+    {
+        float available = Mathf.Max(0f, FollowingGap(car) - BumperGap);
+        if (car.Reservation == null) available = Mathf.Min(available, Mathf.Max(0f, car.StopGap));
+
+        float targetSpeed = Mathf.Min(car.TopSpeed, Mathf.Sqrt(2f * Braking * available));
+        car.Speed = Mathf.MoveTowards(car.Speed, targetSpeed,
+            (targetSpeed < car.Speed ? Braking : Acceleration) * deltaTime);
+        float travel = Mathf.Min(car.Speed * deltaTime, available);
+        if (travel <= 0f)
+        {
+            car.Speed = 0f;
+            return;
+        }
+
+        car.Route.Sample(car.Distance + travel, out Vector2 position, out Vector2 direction);
+        if (!IsClear(car, car.GetBox(position, direction), 0.14f))
+        {
+            car.Speed = 0f;
+            return;
+        }
+
+        car.Place(car.Distance + travel);
+        car.Travelled = travel;
+        car.Speed = travel / deltaTime;
+
+        if (car.Reservation == null) return;
+
+        car.ClearanceRemaining -= travel;
+        if (car.ClearanceRemaining > 0f) return;
+
+        car.Reservation.Junction.Owner = null;
+        car.Reservation = null;
+    }
+
+    private bool IsClear(Car car, Box candidate, float clearance)
+    {
+        foreach (Car other in cars)
+        {
+            if (other != car && candidate.Overlaps(other.Box, clearance)) return false;
+        }
+        return true;
+    }
+
+    internal sealed class Car
+    {
+        internal readonly Route Route;
+        internal readonly float Front;
+        internal readonly float Rear;
+        internal readonly float HalfWidth;
+        internal readonly float TopSpeed;
+        internal float Distance;
+        internal Vector2 Position;
+        internal Vector2 Heading;
+        internal Box Box;
+        internal float Speed;
+        internal float Travelled;
+        internal float FollowingGap;
+        internal float StopGap;
+        internal Pass Approach;
+        internal int WaitStarted;
+        internal Pass Reservation;
+        internal float ClearanceRemaining;
+
+        internal Car(Route route, float front, float rear, float halfWidth, float topSpeed)
+        {
+            Route = route;
+            Front = Mathf.Max(0.4f, front);
+            Rear = Mathf.Max(0.4f, rear);
+            HalfWidth = Mathf.Max(0.4f, halfWidth);
+            TopSpeed = topSpeed;
+        }
+
+        internal void Place(float distance)
+        {
+            Distance = Route.Wrap(distance);
+            Route.Sample(Distance, out Position, out Heading);
+            Box = GetBox(Position, Heading);
+        }
+
+        internal Box GetBox(Vector2 position, Vector2 heading)
+        {
+            return new Box(position + heading * (Front - Rear) * 0.5f, heading, (Front + Rear) * 0.5f, HalfWidth);
         }
     }
 
-    private void SpinWheels(float travelledDistance)
+    internal readonly struct Box
     {
-        float degrees = travelledDistance / (2f * Mathf.PI * wheelRadius) * 360f;
-        foreach (Transform wheel in wheels)
+        internal readonly Vector2 Center;
+        internal readonly Vector2 Axis;
+        internal readonly float Length;
+        internal readonly float Width;
+
+        internal Box(Vector2 center, Vector2 axis, float length, float width)
         {
-            wheel.Rotate(Vector3.right, degrees, Space.Self);
+            Center = center;
+            Axis = axis;
+            Length = length;
+            Width = width;
+        }
+
+        private Vector2 Right => new Vector2(Axis.y, -Axis.x);
+
+        internal float ExtentOn(Vector2 axis) =>
+            Mathf.Abs(Vector2.Dot(Axis, axis)) * Length + Mathf.Abs(Vector2.Dot(Right, axis)) * Width;
+
+        internal bool Overlaps(Box other, float clearance)
+        {
+            Vector2 offset = other.Center - Center;
+            float reach = Length + Width + other.Length + other.Width + clearance;
+            if (offset.sqrMagnitude > reach * reach) return false;
+
+            return OverlapsOn(Axis, other, offset, clearance) && OverlapsOn(Right, other, offset, clearance)
+                && OverlapsOn(other.Axis, other, offset, clearance) && OverlapsOn(other.Right, other, offset, clearance);
+        }
+
+        private bool OverlapsOn(Vector2 axis, Box other, Vector2 offset, float clearance) =>
+            Mathf.Abs(Vector2.Dot(offset, axis)) < ExtentOn(axis) + other.ExtentOn(axis) + clearance;
+    }
+
+    internal sealed class Junction
+    {
+        private readonly Vector2 center;
+        private readonly Vector2 halfSize;
+        internal Car Owner;
+
+        internal Junction(float x, float z, float halfWidth, float halfLength)
+        {
+            center = new Vector2(x, z);
+            halfSize = new Vector2(halfWidth, halfLength);
+        }
+
+        internal bool Contains(Vector2 position) =>
+            Mathf.Abs(position.x - center.x) <= halfSize.x && Mathf.Abs(position.y - center.y) <= halfSize.y;
+    }
+
+    internal sealed class Pass
+    {
+        internal readonly Junction Junction;
+        internal readonly float Entry;
+        internal readonly float Exit;
+        internal readonly Vector2 Incoming;
+
+        internal Pass(Junction junction, float entry, float exit, Vector2 incoming)
+        {
+            Junction = junction;
+            Entry = entry;
+            Exit = exit;
+            Incoming = incoming;
         }
     }
 
-    private void WrapAtCityEdge()
+    internal sealed class Route
     {
-        Vector3 position = transform.position;
-        float minimum = cityMinimum - wrapMargin;
-        float maximum = cityMaximum + wrapMargin;
-        bool needsWrap = false;
+        private readonly List<Vector2> points = new List<Vector2>(36);
+        private readonly float[] distances;
+        internal readonly List<Pass> Passes = new List<Pass>();
+        internal readonly string Name;
+        internal float Length => distances[distances.Length - 1];
 
-        if (Mathf.Abs(travelDirection.x) >= Mathf.Abs(travelDirection.z))
+        internal Route(string name, Junction[] junctions, params Vector2[] corners)
         {
-            if (travelDirection.x > 0f && position.x > maximum)
+            Name = name;
+            for (int index = 0; index < corners.Length; index++)
             {
-                position.x = minimum;
-                needsWrap = true;
+                Vector2 corner = corners[index];
+                Vector2 before = corner + (corners[(index + corners.Length - 1) % corners.Length] - corner).normalized * 8f;
+                Vector2 after = corner + (corners[(index + 1) % corners.Length] - corner).normalized * 8f;
+                for (int point = 0; point <= 8; point++)
+                {
+                    float t = point / 8f;
+                    points.Add(Vector2.Lerp(Vector2.Lerp(before, corner, t), Vector2.Lerp(corner, after, t), t));
+                }
             }
-            else if (travelDirection.x < 0f && position.x < minimum)
+
+            distances = new float[points.Count + 1];
+            for (int index = 0; index < points.Count; index++)
+                distances[index + 1] = distances[index] + Vector2.Distance(points[index], points[(index + 1) % points.Count]);
+
+            foreach (Junction junction in junctions)
             {
-                position.x = maximum;
-                needsWrap = true;
+                float entry = -1f;
+                for (float distance = 0f; distance < Length; distance += 0.2f)
+                {
+                    bool inside = junction.Contains(PointAt(distance));
+                    if (inside && entry < 0f) entry = distance;
+                    if (inside || entry < 0f) continue;
+
+                    Sample(entry - 1f, out _, out Vector2 incoming);
+                    Passes.Add(new Pass(junction, entry, distance, incoming));
+                    entry = -1f;
+                }
             }
         }
-        else
+
+        internal float Wrap(float value)
         {
-            if (travelDirection.z > 0f && position.z > maximum)
+            float wrapped = value % Length;
+            return wrapped < 0f ? wrapped + Length : wrapped;
+        }
+
+        internal float Forward(float from, float to) => Wrap(to - from);
+
+        internal Pass NextPass(float from, out float distance)
+        {
+            Pass nearest = null;
+            distance = float.PositiveInfinity;
+            foreach (Pass pass in Passes)
             {
-                position.z = minimum;
-                needsWrap = true;
+                float forward = Forward(from, pass.Entry);
+                if (forward >= distance) continue;
+
+                distance = forward;
+                nearest = pass;
             }
-            else if (travelDirection.z < 0f && position.z < minimum)
+            return nearest;
+        }
+
+        private Vector2 PointAt(float distance)
+        {
+            distance = Wrap(distance);
+            int index = Array.BinarySearch(distances, distance);
+            if (index < 0) index = ~index - 1;
+            if (index >= points.Count) return points[0];
+
+            return Vector2.Lerp(points[index], points[(index + 1) % points.Count],
+                (distance - distances[index]) / (distances[index + 1] - distances[index]));
+        }
+
+        internal void Sample(float distance, out Vector2 position, out Vector2 heading)
+        {
+            position = PointAt(distance);
+            heading = (PointAt(distance + 0.35f) - PointAt(distance - 0.35f)).normalized;
+        }
+
+        internal float Project(Vector2 position, Vector2 heading, out float distance)
+        {
+            float best = float.PositiveInfinity;
+            distance = 0f;
+            for (int index = 0; index < points.Count; index++)
             {
-                position.z = maximum;
-                needsWrap = true;
+                Vector2 edge = points[(index + 1) % points.Count] - points[index];
+                float fraction = Mathf.Clamp01(Vector2.Dot(position - points[index], edge) / edge.sqrMagnitude);
+                float error = Vector2.Distance(position, points[index] + edge * fraction)
+                    + (1f - Vector2.Dot(edge.normalized, heading)) * 20f;
+                if (error >= best) continue;
+
+                best = error;
+                distance = distances[index] + edge.magnitude * fraction;
             }
+            return best;
         }
-
-        if (!needsWrap || IsPositionClear(position, collisionRadius * 2f))
-        {
-            transform.position = position;
-        }
-        else
-        {
-            currentSpeed = 0f;
-        }
-    }
-
-    private void OnDrawGizmosSelected()
-    {
-        Vector3 direction = Application.isPlaying
-            ? travelDirection
-            : Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
-        Vector3 origin = transform.position + Vector3.up * 0.65f + direction * 0.8f;
-
-        Gizmos.color = Color.yellow;
-        Gizmos.DrawLine(origin, origin + direction * sensorDistance);
-        Gizmos.DrawWireSphere(origin + direction * sensorDistance, collisionRadius);
     }
 }

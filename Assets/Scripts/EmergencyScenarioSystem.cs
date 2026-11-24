@@ -1,928 +1,412 @@
-using System;
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
-public static class EmergencyScenarioBootstrap
+[DisallowMultipleComponent]
+public sealed class EmergencyScenarioSystem : MonoBehaviour
 {
-    // Kept disabled until the real NPC, emergency vehicle and fire assets are imported.
-    public static bool EventsEnabled = false;
+    private const float AlertDelay = 2f;
+    private const float ResponseTime = 60f;
+    private const float SuppressionTime = 7f;
+    private const float VehicleSpeed = 7f;
+    private const float BlockedTime = 8f;
 
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    private static void CreateScenario()
-    {
-        if (!EventsEnabled)
-        {
-            return;
-        }
+    [SerializeField] private Camera demoCamera;
+    [SerializeField] private Transform incidentBuilding;
+    [SerializeField] private GameObject fireEffectPrefab;
+    [SerializeField] private GameObject fireTruckPrefab;
+    [SerializeField] private GameObject ambulancePrefab;
+    [SerializeField] private Material urpMaterial;
+    [SerializeField] private Vector3 fireTruckStart;
+    [SerializeField] private Vector3 fireTruckBay;
+    [SerializeField] private Vector3 ambulanceStart;
+    [SerializeField] private Vector3 ambulanceBay;
 
-        Scene scene = SceneManager.GetActiveScene();
-        if (!scene.IsValid() || EmergencyScenarioManager.Instance != null)
-        {
-            return;
-        }
+    private readonly FireResponse response = new FireResponse(AlertDelay, ResponseTime, SuppressionTime);
+    private readonly Dictionary<Material, Material> convertedMaterials = new Dictionary<Material, Material>();
+    private readonly RaycastHit[] obstacleHits = new RaycastHit[24];
 
-        Transform cityRoot = null;
-        foreach (GameObject root in scene.GetRootGameObjects())
-        {
-            if (string.Equals(root.name, "Demonstration", StringComparison.Ordinal))
-            {
-                cityRoot = root.transform;
-                break;
-            }
-        }
-
-        if (cityRoot == null)
-        {
-            return;
-        }
-
-        GameObject managerObject = new GameObject("Emergency Scenario Manager");
-        EmergencyScenarioManager manager = managerObject.AddComponent<EmergencyScenarioManager>();
-        manager.Initialize(cityRoot);
-    }
-}
-
-public sealed class EmergencyScenarioManager : MonoBehaviour
-{
-    public static EmergencyScenarioManager Instance { get; private set; }
-
-    private const float DayDuration = 360f;
-    private const float FirstEventTime = 90f;
-    private const float NoNewEventTime = 330f;
-    private const float FireDevelopmentTime = 10f;
-    private const float RescueDuration = 7f;
-    private const int EventCount = 3;
-
-    private readonly List<BuildingSite> buildings = new List<BuildingSite>();
-    private readonly List<Light> nightLights = new List<Light>();
-    private readonly List<CitizenAgent> citizens = new List<CitizenAgent>();
-    private readonly float[] eventTimes = new float[EventCount];
-
-    private Transform cityRoot;
-    private DirectionalLightSnapshot sun;
-    private EmergencyEvent activeEvent;
     private EmergencyVehicle fireTruck;
     private EmergencyVehicle ambulance;
-    private int eventsStarted;
-    private int eventsCompleted;
-    private int previousBuildingIndex = -1;
-    private float elapsed;
-    private float achievementUntil;
-    private string achievementText = string.Empty;
-    private bool scenarioFinished;
-    private bool glassEventCreated;
-    private GUIStyle titleStyle;
-    private GUIStyle bodyStyle;
-    private GUIStyle achievementStyle;
+    private Vector3 firePoint;
+    private GameObject fireEffect;
+    private LineRenderer waterStream;
+    private Material redMaterial;
+    private Material blueMaterial;
 
-    public Vector3 CurrentFirePoint => activeEvent != null ? activeEvent.FirePoint : transform.position;
-    public bool IsNight { get; private set; }
-
-    private void Awake()
+    private void Start()
     {
-        Instance = this;
+        Renderer buildingRenderer = incidentBuilding != null
+            ? incidentBuilding.GetComponentInChildren<Renderer>()
+            : null;
+        if (demoCamera == null || buildingRenderer == null || fireEffectPrefab == null
+            || fireTruckPrefab == null || ambulancePrefab == null || urpMaterial == null
+            || !ValidRoute(fireTruckStart, fireTruckBay) || !ValidRoute(ambulanceStart, ambulanceBay)
+            || (fireTruckBay - ambulanceBay).sqrMagnitude < 25f)
+        {
+            Debug.LogError("Emergency demo: check the building, camera, prefabs, material and separate parking bays.", this);
+            enabled = false;
+            return;
+        }
+
+        Bounds buildingBounds = buildingRenderer.bounds;
+        foreach (Renderer renderer in incidentBuilding.GetComponentsInChildren<Renderer>())
+        {
+            buildingBounds.Encapsulate(renderer.bounds);
+        }
+
+        firePoint = new Vector3(buildingBounds.min.x - 0.6f,
+            buildingBounds.min.y + buildingBounds.size.y * 0.55f, buildingBounds.center.z);
+
+        demoCamera.transform.position = new Vector3(-91f, 50f, -22f);
+        demoCamera.transform.LookAt(new Vector3(-39f, 5f, -15f));
+        demoCamera.fieldOfView = 50f;
+
+        redMaterial = new Material(urpMaterial) { color = new Color(1f, 0.13f, 0.07f) };
+        blueMaterial = new Material(urpMaterial) { color = new Color(0.13f, 0.8f, 1f) };
+        fireTruck = CreateVehicle("Xe cứu hỏa", fireTruckPrefab, fireTruckStart, fireTruckBay, redMaterial);
+        ambulance = CreateVehicle("Xe cứu thương", ambulancePrefab, ambulanceStart, ambulanceBay, blueMaterial);
+        waterStream = CreateLine("Vòi phun", blueMaterial, 12, 0.22f);
+        waterStream.enabled = false;
     }
 
-    public void Initialize(Transform root)
+    private static bool ValidRoute(Vector3 start, Vector3 bay)
     {
-        cityRoot = root;
-        eventTimes[0] = FirstEventTime;
-        eventTimes[1] = UnityEngine.Random.Range(155f, 205f);
-        eventTimes[2] = UnityEngine.Random.Range(
-            Mathf.Max(245f, eventTimes[1] + 45f),
-            300f);
-        FindBuildings();
-        CreateEmergencyVehicles();
-        CreateNightLights();
-        CaptureSun();
+        return Mathf.Abs(start.y - bay.y) < 0.01f && (bay - start).sqrMagnitude > 1f;
     }
 
-    private void Update()
+    private void LateUpdate()
     {
-        elapsed = Mathf.Min(DayDuration, elapsed + Time.deltaTime);
-        UpdateDayNight();
-        HandleMouseInput();
-
-        if (!scenarioFinished
-            && eventsStarted < EventCount
-            && elapsed >= eventTimes[eventsStarted]
-            && elapsed < NoNewEventTime
-            && activeEvent == null)
+        float deltaTime = Time.deltaTime;
+        FireResponse.Phase previousPhase = response.Status;
+        response.Advance(deltaTime);
+        if (previousPhase == FireResponse.Phase.Waiting && response.Status == FireResponse.Phase.Dispatch)
         {
-            StartEmergencyEvent();
+            fireEffect = Instantiate(fireEffectPrefab, firePoint, Quaternion.identity, transform);
+            fireTruck.Marker.enabled = true;
+            ambulance.Marker.enabled = true;
         }
 
-        if (activeEvent != null)
+        if (response.Status == FireResponse.Phase.Dispatch)
         {
-            UpdateEmergencyEvent();
+            if (Input.GetKeyDown(KeyCode.Alpha1)) response.Dispatch(0);
+            if (Input.GetKeyDown(KeyCode.Alpha2)) response.Dispatch(1);
+
+            // Traffic moves its transforms in Update. Query their current collider positions.
+            if (response.GetVehicle(0) == FireResponse.VehicleStatus.EnRoute
+                || response.GetVehicle(1) == FireResponse.VehicleStatus.EnRoute)
+            {
+                Physics.SyncTransforms();
+                MoveVehicle(0, fireTruck, deltaTime);
+                MoveVehicle(1, ambulance, deltaTime);
+            }
         }
 
-        if (elapsed >= NoNewEventTime && activeEvent != null)
+        waterStream.enabled = response.Status == FireResponse.Phase.Suppressing;
+        if (waterStream.enabled)
         {
-            // The final 30 seconds must be quiet. Finish an overdue rescue cleanly.
-            CompleteActiveEvent();
+            AnimateWaterStream();
         }
 
-        if (elapsed >= DayDuration && !scenarioFinished)
+        if (response.Status != previousPhase && response.IsFinished)
         {
-            scenarioFinished = true;
-            achievementText = "HOAN THANH 1 NGAY - " + eventsCompleted + "/3 SU KIEN DA XU LY";
-            achievementUntil = Time.time + 10f;
+            fireTruck.Marker.enabled = false;
+            ambulance.Marker.enabled = false;
+            if (response.Status == FireResponse.Phase.Succeeded)
+            {
+                Destroy(fireEffect);
+            }
         }
     }
 
-    private void FindBuildings()
+    private EmergencyVehicle CreateVehicle(
+        string label, GameObject prefab, Vector3 start, Vector3 bay, Material markerMaterial)
     {
-        Transform[] transforms = cityRoot.GetComponentsInChildren<Transform>(true);
-        foreach (Transform candidate in transforms)
+        Quaternion facing = Quaternion.LookRotation(bay - start);
+        GameObject vehicle = Instantiate(prefab, start, facing, transform);
+        vehicle.name = label;
+
+        // The Toon Vehicles ambulance ships with Built-in Standard materials.
+        float roofHeight = 0f;
+        foreach (Renderer renderer in vehicle.GetComponentsInChildren<Renderer>())
         {
-            if (candidate.name.IndexOf("Building", StringComparison.OrdinalIgnoreCase) < 0)
+            roofHeight = Mathf.Max(roofHeight, renderer.bounds.max.y - start.y);
+            Material[] materials = renderer.sharedMaterials;
+            for (int index = 0; index < materials.Length; index++)
             {
-                continue;
-            }
-
-            Renderer[] renderers = candidate.GetComponentsInChildren<Renderer>(true);
-            if (renderers.Length == 0)
-            {
-                continue;
-            }
-
-            Bounds bounds = renderers[0].bounds;
-            foreach (Renderer renderer in renderers)
-            {
-                bounds.Encapsulate(renderer.bounds);
-            }
-
-            if (bounds.size.y < 8f || bounds.size.x < 4f || bounds.size.z < 4f)
-            {
-                continue;
-            }
-
-            bool overlapsExisting = false;
-            foreach (BuildingSite site in buildings)
-            {
-                if (Vector3.Distance(site.Bounds.center, bounds.center) < 4f)
+                Material source = materials[index];
+                if (source == null || source.shader.name != "Standard") continue;
+                if (!convertedMaterials.TryGetValue(source, out Material replacement))
                 {
-                    overlapsExisting = true;
-                    break;
+                    replacement = new Material(urpMaterial) { color = source.color };
+                    convertedMaterials.Add(source, replacement);
                 }
+
+                materials[index] = replacement;
             }
-
-            if (overlapsExisting)
-            {
-                continue;
-            }
-
-            Vector3 towardStreet = -new Vector3(bounds.center.x, 0f, bounds.center.z).normalized;
-            if (towardStreet.sqrMagnitude < 0.1f)
-            {
-                towardStreet = candidate.forward;
-            }
-
-            float horizontalExtent = Mathf.Max(bounds.extents.x, bounds.extents.z);
-            Vector3 door = new Vector3(bounds.center.x, bounds.min.y + 1f, bounds.center.z)
-                + towardStreet * horizontalExtent;
-            Vector3 approach = door + towardStreet * 7f;
-            Vector3 firePoint = bounds.center
-                + Vector3.up * Mathf.Max(2f, bounds.extents.y * 0.25f)
-                + candidate.right * Mathf.Min(3f, bounds.extents.x * 0.4f);
-
-            buildings.Add(new BuildingSite
-            {
-                Transform = candidate,
-                Bounds = bounds,
-                Door = door,
-                Approach = approach,
-                FirePoint = firePoint,
-                Category = "A" + ((buildings.Count % 3) + 1)
-            });
+            renderer.sharedMaterials = materials;
         }
 
-        if (buildings.Count == 0)
-        {
-            buildings.Add(new BuildingSite
-            {
-                Transform = cityRoot,
-                Bounds = new Bounds(Vector3.zero, new Vector3(10f, 20f, 10f)),
-                Door = Vector3.zero,
-                Approach = new Vector3(0f, 0f, -7f),
-                FirePoint = new Vector3(0f, 8f, 0f),
-                Category = "A1"
-            });
-        }
+        GameObject beacon = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        beacon.name = "Đèn nhận diện";
+        beacon.GetComponent<Collider>().enabled = false;
+        beacon.transform.SetParent(vehicle.transform, false);
+        beacon.transform.localPosition = new Vector3(0f, roofHeight + 0.08f, 0.35f);
+        beacon.transform.localScale = new Vector3(1.3f, 0.22f, 0.46f);
+        beacon.GetComponent<Renderer>().sharedMaterial = markerMaterial;
+
+        LineRenderer marker = CreateLine(label + " — điểm đỗ", markerMaterial, 4, 0.16f);
+        marker.loop = true;
+        Vector3 ground = bay + Vector3.up * 0.09f;
+        marker.SetPosition(0, ground + facing * new Vector3(-1.45f, 0f, -2.6f));
+        marker.SetPosition(1, ground + facing * new Vector3(-1.45f, 0f, 2.6f));
+        marker.SetPosition(2, ground + facing * new Vector3(1.45f, 0f, 2.6f));
+        marker.SetPosition(3, ground + facing * new Vector3(1.45f, 0f, -2.6f));
+        marker.enabled = false;
+        return new EmergencyVehicle(vehicle.transform, bay, marker);
     }
 
-    private void CreateEmergencyVehicles()
+    private LineRenderer CreateLine(string label, Material material, int points, float width)
     {
-        fireTruck = EmergencyVehicle.Create(
-            "Fire Truck", new Vector3(-42f, 1.2f, -64f), new Color(0.85f, 0.05f, 0.03f), true);
-        ambulance = EmergencyVehicle.Create(
-            "Ambulance", new Vector3(-34f, 1.2f, -64f), Color.white, false);
+        var lineObject = new GameObject(label);
+        lineObject.transform.SetParent(transform, false);
+        LineRenderer line = lineObject.AddComponent<LineRenderer>();
+        line.sharedMaterial = material;
+        line.positionCount = points;
+        line.widthMultiplier = width;
+        line.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        return line;
     }
 
-    private void CaptureSun()
+    private void MoveVehicle(int index, EmergencyVehicle vehicle, float deltaTime)
     {
-        Light[] lights = FindObjectsOfType<Light>(true);
-        foreach (Light light in lights)
-        {
-            if (light.type == LightType.Directional)
-            {
-                sun = new DirectionalLightSnapshot(light);
-                return;
-            }
-        }
-    }
-
-    private void CreateNightLights()
-    {
-        Transform[] transforms = cityRoot.GetComponentsInChildren<Transform>(true);
-        int created = 0;
-        for (int index = 0; index < transforms.Length && created < 18; index++)
-        {
-            Transform candidate = transforms[index];
-            bool suitable = candidate.name.IndexOf("traffic_light_", StringComparison.OrdinalIgnoreCase) >= 0
-                || candidate.name.IndexOf("Spotlight", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (!suitable || index % 3 != 0)
-            {
-                continue;
-            }
-
-            GameObject lightObject = new GameObject("Runtime Street Light");
-            lightObject.transform.SetParent(candidate, false);
-            lightObject.transform.position = candidate.position + Vector3.up * 4.5f;
-            Light pointLight = lightObject.AddComponent<Light>();
-            pointLight.type = LightType.Point;
-            pointLight.color = new Color(1f, 0.78f, 0.42f);
-            pointLight.range = 12f;
-            pointLight.intensity = 2.2f;
-            pointLight.enabled = false;
-            nightLights.Add(pointLight);
-            created++;
-        }
-    }
-
-    private void UpdateDayNight()
-    {
-        float dayProgress = elapsed / DayDuration;
-        float sunWave = Mathf.Sin(dayProgress * Mathf.PI * 2f - Mathf.PI * 0.5f);
-        float daylight = Mathf.InverseLerp(-0.18f, 0.35f, sunWave);
-        IsNight = daylight < 0.28f;
-
-        if (sun.Light != null)
-        {
-            sun.Light.transform.rotation = Quaternion.Euler(dayProgress * 360f - 90f, 25f, 0f);
-            sun.Light.intensity = Mathf.Lerp(0.03f, sun.OriginalIntensity, daylight);
-            sun.Light.color = Color.Lerp(new Color(0.25f, 0.32f, 0.55f), sun.OriginalColor, daylight);
-        }
-
-        RenderSettings.ambientLight = Color.Lerp(
-            new Color(0.025f, 0.035f, 0.08f),
-            new Color(0.72f, 0.75f, 0.78f),
-            daylight);
-
-        foreach (Light light in nightLights)
-        {
-            light.enabled = IsNight;
-        }
-
-        if (fireTruck != null) fireTruck.SetNightLights(IsNight);
-        if (ambulance != null) ambulance.SetNightLights(IsNight);
-        if (activeEvent != null) activeEvent.SetNightIntensity(IsNight);
-    }
-
-    private void StartEmergencyEvent()
-    {
-        int buildingIndex = UnityEngine.Random.Range(0, buildings.Count);
-        if (buildings.Count > 1 && buildingIndex == previousBuildingIndex)
-        {
-            buildingIndex = (buildingIndex + UnityEngine.Random.Range(1, buildings.Count)) % buildings.Count;
-        }
-
-        previousBuildingIndex = buildingIndex;
-        BuildingSite site = buildings[buildingIndex];
-        activeEvent = new EmergencyEvent(site, eventsStarted + 1);
-        activeEvent.CreateEffects();
-        eventsStarted++;
-    }
-
-    private void UpdateEmergencyEvent()
-    {
-        activeEvent.Age += Time.deltaTime;
-        activeEvent.UpdateMarker();
-        activeEvent.UpdateFire(IsNight);
-
-        if (activeEvent.Age >= FireDevelopmentTime && !activeEvent.FireStarted)
-        {
-            activeEvent.StartFire();
-        }
-
-        if (Time.time >= activeEvent.NextCitizenTime && citizens.Count < 30)
-        {
-            CitizenAgent citizen = CitizenAgent.Create(activeEvent.Site.Door, activeEvent.Site.Approach);
-            citizens.Add(citizen);
-            activeEvent.NextCitizenTime = Time.time + UnityEngine.Random.Range(0.8f, 1.5f);
-        }
-
-        if (activeEvent.FireStarted && activeEvent.Age > 15f)
-        {
-            if (!activeEvent.FireTruckArrived) fireTruck.SetDestination(activeEvent.Site.Approach);
-            if (!activeEvent.AmbulanceArrived) ambulance.SetDestination(activeEvent.Site.Approach + Vector3.right * 3f);
-        }
-
-        if (activeEvent.FireStarted && eventsStarted == 2 && !glassEventCreated && activeEvent.Age > 12f)
-        {
-            PurpleGlassHazard.Create(activeEvent.FirePoint + Vector3.up * 9f, activeEvent.Site.Door, citizens);
-            glassEventCreated = true;
-        }
-
-        if (activeEvent.FireTruckArrived && activeEvent.AmbulanceArrived)
-        {
-            if (!activeEvent.RescueStarted)
-            {
-                activeEvent.RescueStarted = true;
-                fireTruck.BeginRescue(activeEvent.FirePoint);
-            }
-
-            activeEvent.RescueProgress += Time.deltaTime;
-            activeEvent.SetSuppression(activeEvent.RescueProgress / RescueDuration);
-            if (activeEvent.RescueProgress >= RescueDuration)
-            {
-                CompleteActiveEvent();
-            }
-        }
-    }
-
-    private void CompleteActiveEvent()
-    {
-        if (activeEvent == null)
+        if (response.Status != FireResponse.Phase.Dispatch
+            || response.GetVehicle(index) != FireResponse.VehicleStatus.EnRoute)
         {
             return;
         }
 
-        fireTruck.EndRescue();
-        activeEvent.DestroyEffects();
-        eventsCompleted++;
-        achievementText = "THANH TUU: CUU HO " + activeEvent.Site.Category
-            + " - SU KIEN " + activeEvent.Number + " HOAN TAT";
-        achievementUntil = Time.time + 5f;
-        activeEvent = null;
+        if (vehicle.Body == null)
+        {
+            response.Block(index);
+            return;
+        }
+
+        Vector3 current = vehicle.Body.position;
+        float remaining = Vector3.Distance(current, vehicle.Bay);
+        float step = Mathf.Min(VehicleSpeed * deltaTime, remaining);
+        if (HasObstacle(vehicle.Body, step))
+        {
+            vehicle.BlockedFor += deltaTime;
+            if (vehicle.BlockedFor >= BlockedTime) response.Block(index);
+            return;
+        }
+
+        vehicle.BlockedFor = 0f;
+        vehicle.Body.position = Vector3.MoveTowards(current, vehicle.Bay, step);
+        if (step >= remaining)
+        {
+            response.Arrive(index);
+        }
     }
 
-    private void HandleMouseInput()
+    private bool HasObstacle(Transform vehicle, float step)
     {
-        if (!Input.GetMouseButtonDown(0) && !Input.GetMouseButtonDown(1))
+        // The sweep starts inside the vehicle and above the road surface.
+        int count = Physics.BoxCastNonAlloc(vehicle.position + Vector3.up * 1.15f,
+            new Vector3(1.12f, 0.6f, 2.35f), vehicle.forward, obstacleHits,
+            vehicle.rotation, step + 0.25f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+        for (int index = 0; index < count; index++)
         {
-            return;
+            Collider hit = obstacleHits[index].collider;
+            if (hit != null && hit.transform != vehicle && !hit.transform.IsChildOf(vehicle)) return true;
         }
 
-        Camera camera = Camera.main;
-        if (camera == null)
-        {
-            return;
-        }
-
-        Ray ray = camera.ScreenPointToRay(Input.mousePosition);
-        if (!Physics.Raycast(ray, out RaycastHit hit, 500f, ~0, QueryTriggerInteraction.Ignore))
-        {
-            return;
-        }
-
-        EmergencyVehicle selectedVehicle = Input.GetMouseButtonDown(0) ? fireTruck : ambulance;
-        selectedVehicle.SetDestination(hit.point);
-        RuntimeVisuals.CreateClickMarker(hit.point, selectedVehicle.IsFireTruck ? Color.red : Color.cyan);
+        return count == obstacleHits.Length;
     }
 
-    public void NotifyVehicleArrived(EmergencyVehicle vehicle)
+    private void AnimateWaterStream()
     {
-        if (activeEvent == null || Vector3.Distance(vehicle.transform.position, activeEvent.Site.Approach) > 12f)
+        Vector3 start = fireTruck.Bay + Vector3.up * 2.7f;
+        for (int index = 0; index < waterStream.positionCount; index++)
         {
-            return;
+            float ratio = index / (float)(waterStream.positionCount - 1);
+            Vector3 point = Vector3.Lerp(start, firePoint, ratio);
+            point.y += Mathf.Sin(ratio * Mathf.PI) * 2.7f;
+            waterStream.SetPosition(index, point);
         }
-
-        if (vehicle.IsFireTruck) activeEvent.FireTruckArrived = true;
-        else activeEvent.AmbulanceArrived = true;
     }
 
     private void OnGUI()
     {
-        EnsureGuiStyles();
-        int remaining = Mathf.CeilToInt(DayDuration - elapsed);
-        string phase = IsNight ? "DEM" : "NGAY";
-        GUI.Box(new Rect(15f, 15f, 390f, 122f), string.Empty);
-        GUI.Label(new Rect(28f, 22f, 360f, 28f), "TRUNG TAM CUU HO - " + phase, titleStyle);
-        GUI.Label(new Rect(28f, 52f, 360f, 75f),
-            "Thoi gian con lai: " + (remaining / 60).ToString("00") + ":" + (remaining % 60).ToString("00")
-            + "\nSu kien: " + eventsCompleted + "/3 hoan tat"
-            + "\nChuot trai: xe cuu hoa | Chuot phai: xe cuu thuong", bodyStyle);
+        const float Width = 420f;
+        const float Height = 230f;
+        float scale = Mathf.Min(1f, (Screen.width - 24f) / Width, (Screen.height - 24f) / Height);
+        if (scale <= 0f) return;
 
-        if (activeEvent != null)
+        Matrix4x4 previousMatrix = GUI.matrix;
+        GUI.matrix = Matrix4x4.TRS(new Vector3(12f, 12f, 0f), Quaternion.identity,
+            new Vector3(scale, scale, 1f));
+
+        GUILayout.BeginArea(new Rect(0f, 0f, Width, Height), GUI.skin.box);
+        GUILayout.Label("ĐIỀU PHỐI CỨU HỘ · NEWMAP");
+        GUILayout.Label(GetIncidentMessage());
+        GUILayout.Label("Bấm nút hoặc nhấn 1 / 2 để điều xe đến ô đỗ đã đánh dấu.");
+        DrawDispatchButton(0, "1  Xe cứu hỏa · ô đỏ");
+        DrawDispatchButton(1, "2  Xe cứu thương · ô xanh");
+        GUILayout.Label("Số ca xử lý thành công: " + response.CompletedCount + "/1");
+        GUILayout.EndArea();
+
+        GUI.matrix = previousMatrix;
+    }
+
+    private void DrawDispatchButton(int index, string label)
+    {
+        FireResponse.VehicleStatus status = response.GetVehicle(index);
+        bool wasEnabled = GUI.enabled;
+        GUI.enabled = wasEnabled && response.Status == FireResponse.Phase.Dispatch
+            && status == FireResponse.VehicleStatus.Ready;
+        if (GUILayout.Button(label + " — " + GetVehicleMessage(status), GUILayout.Height(30f)))
         {
-            string state = !activeEvent.FireStarted
-                ? "KHOI - lua bung sau " + Mathf.CeilToInt(FireDevelopmentTime - activeEvent.Age) + "s"
-                : activeEvent.RescueStarted
-                    ? "DANG XU LY " + Mathf.CeilToInt(activeEvent.RescueProgress) + "/7s"
-                    : "DANG CHAY - DIEU XE DEN MUI TEN";
-            GUI.Box(new Rect(15f, 145f, 390f, 58f), string.Empty);
-            GUI.Label(new Rect(28f, 157f, 365f, 40f),
-                activeEvent.Site.Category + " | " + state, bodyStyle);
+            response.Dispatch(index);
         }
+        GUI.enabled = wasEnabled;
+    }
 
-        if (Time.time < achievementUntil)
+    private string GetIncidentMessage()
+    {
+        switch (response.Status)
         {
-            GUI.Box(new Rect(Screen.width * 0.5f - 310f, 25f, 620f, 70f), string.Empty);
-            GUI.Label(new Rect(Screen.width * 0.5f - 295f, 40f, 590f, 45f),
-                achievementText, achievementStyle);
+            case FireResponse.Phase.Waiting:
+                return "Đang theo dõi thành phố…";
+            case FireResponse.Phase.Dispatch:
+                return $"Phát hiện cháy tại Eco Building Grid · còn {Mathf.CeilToInt(response.Remaining)} giây";
+            case FireResponse.Phase.Suppressing:
+                return $"Hai xe đã đến. Đang dập lửa · còn {Mathf.CeilToInt(response.Remaining)} giây";
+            case FireResponse.Phase.Succeeded:
+                return "ĐÃ XỬ LÝ · Hai xe đã đến và hoàn tất dập lửa.";
+            case FireResponse.Phase.TimedOut:
+                return "HẾT GIỜ · Ca cháy chưa được xử lý.";
+            default:
+                return "KHÔNG TỚI ĐƯỢC ĐÍCH · Xe bị chặn hoặc không còn khả dụng.";
         }
     }
 
-    private void EnsureGuiStyles()
+    private string GetVehicleMessage(FireResponse.VehicleStatus status)
     {
-        if (titleStyle != null) return;
-        titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 18, fontStyle = FontStyle.Bold };
-        titleStyle.normal.textColor = Color.white;
-        bodyStyle = new GUIStyle(GUI.skin.label) { fontSize = 14 };
-        bodyStyle.normal.textColor = Color.white;
-        achievementStyle = new GUIStyle(GUI.skin.label)
+        switch (status)
         {
-            fontSize = 20,
-            fontStyle = FontStyle.Bold,
-            alignment = TextAnchor.MiddleCenter
-        };
-        achievementStyle.normal.textColor = new Color(1f, 0.82f, 0.1f);
-    }
-
-    private sealed class BuildingSite
-    {
-        public Transform Transform;
-        public Bounds Bounds;
-        public Vector3 Door;
-        public Vector3 Approach;
-        public Vector3 FirePoint;
-        public string Category;
-    }
-
-    private sealed class EmergencyEvent
-    {
-        public readonly BuildingSite Site;
-        public readonly int Number;
-        public float Age;
-        public float NextCitizenTime;
-        public float RescueProgress;
-        public bool FireStarted;
-        public bool FireTruckArrived;
-        public bool AmbulanceArrived;
-        public bool RescueStarted;
-
-        private GameObject marker;
-        private ParticleSystem smoke;
-        private ParticleSystem fire;
-        private Light fireLight;
-
-        public Vector3 FirePoint => Site.FirePoint;
-
-        public EmergencyEvent(BuildingSite site, int number)
-        {
-            Site = site;
-            Number = number;
-            NextCitizenTime = Time.time;
-        }
-
-        public void CreateEffects()
-        {
-            marker = RuntimeVisuals.CreateTargetMarker(Site.Approach);
-            smoke = RuntimeVisuals.CreateParticleEffect("Emergency Smoke", Site.FirePoint, false);
-        }
-
-        public void StartFire()
-        {
-            FireStarted = true;
-            fire = RuntimeVisuals.CreateParticleEffect("Emergency Fire", Site.FirePoint, true);
-            GameObject lightObject = new GameObject("Fire Light");
-            lightObject.transform.position = Site.FirePoint;
-            fireLight = lightObject.AddComponent<Light>();
-            fireLight.type = LightType.Point;
-            fireLight.color = new Color(1f, 0.24f, 0.03f);
-            fireLight.range = 18f;
-            fireLight.intensity = 3f;
-        }
-
-        public void UpdateMarker()
-        {
-            if (marker != null)
-            {
-                marker.transform.position = Site.Approach
-                    + Vector3.up * (4.5f + Mathf.Sin(Time.time * 3f) * 0.35f);
-                marker.transform.Rotate(Vector3.up, 55f * Time.deltaTime, Space.World);
-            }
-        }
-
-        public void UpdateFire(bool night)
-        {
-            if (fireLight != null)
-            {
-                fireLight.intensity = (night ? 5.5f : 2.7f) + Mathf.Sin(Time.time * 15f) * 0.5f;
-            }
-        }
-
-        public void SetNightIntensity(bool night)
-        {
-            if (fireLight != null) fireLight.range = night ? 24f : 15f;
-        }
-
-        public void SetSuppression(float ratio)
-        {
-            if (fire != null)
-            {
-                ParticleSystem.EmissionModule emission = fire.emission;
-                emission.rateOverTime = Mathf.Lerp(45f, 0f, Mathf.Clamp01(ratio));
-            }
-        }
-
-        public void DestroyEffects()
-        {
-            if (marker != null) Destroy(marker);
-            if (smoke != null) Destroy(smoke.gameObject);
-            if (fire != null) Destroy(fire.gameObject);
-            if (fireLight != null) Destroy(fireLight.gameObject);
+            case FireResponse.VehicleStatus.EnRoute: return response.IsFinished ? "Đã dừng" : "Đang đến";
+            case FireResponse.VehicleStatus.Arrived: return "Đã đến";
+            case FireResponse.VehicleStatus.Blocked: return "Không đến được";
+            default: return "Chờ lệnh";
         }
     }
 
-    private struct DirectionalLightSnapshot
+    private void OnDestroy()
     {
-        public Light Light;
-        public float OriginalIntensity;
-        public Color OriginalColor;
+        foreach (Material material in convertedMaterials.Values) Destroy(material);
+        if (redMaterial != null) Destroy(redMaterial);
+        if (blueMaterial != null) Destroy(blueMaterial);
+    }
 
-        public DirectionalLightSnapshot(Light light)
+    private sealed class EmergencyVehicle
+    {
+        public readonly Transform Body;
+        public readonly Vector3 Bay;
+        public readonly LineRenderer Marker;
+        public float BlockedFor;
+
+        public EmergencyVehicle(Transform body, Vector3 bay, LineRenderer marker)
         {
-            Light = light;
-            OriginalIntensity = light.intensity;
-            OriginalColor = light.color;
+            Body = body;
+            Bay = bay;
+            Marker = marker;
         }
     }
 }
 
-public sealed class EmergencyVehicle : MonoBehaviour
+// Tracks the incident independently of the scene and its frame-by-frame vehicle movement.
+internal sealed class FireResponse
 {
-    private readonly RaycastHit[] obstacleHits = new RaycastHit[12];
-    private Vector3 destination;
-    private bool hasDestination;
-    private Transform ladder;
-    private LineRenderer waterStream;
-    private Light[] headlights;
-    private Vector3 rescueTarget;
-    private bool rescuing;
+    internal enum Phase { Waiting, Dispatch, Suppressing, Succeeded, TimedOut, RouteBlocked }
+    internal enum VehicleStatus { Ready, EnRoute, Arrived, Blocked }
 
-    public bool IsFireTruck { get; private set; }
+    private readonly VehicleStatus[] vehicles = new VehicleStatus[2];
+    private readonly float alertDelay;
+    private readonly float responseTime;
+    private readonly float suppressionTime;
+    private float waiting;
+    private float suppressionProgress;
 
-    public static EmergencyVehicle Create(string vehicleName, Vector3 position, Color color, bool fireTruck)
+    internal Phase Status { get; private set; }
+    internal float Remaining { get; private set; }
+    internal int CompletedCount => Status == Phase.Succeeded ? 1 : 0;
+    internal bool IsFinished => Status == Phase.Succeeded || Status == Phase.TimedOut || Status == Phase.RouteBlocked;
+
+    internal FireResponse(float alertDelay, float responseTime, float suppressionTime)
     {
-        // Keep the controller root at unit scale so the ladder, lights and water
-        // animation are not distorted by the truck body's visual scale.
-        GameObject root = new GameObject(vehicleName);
-        root.transform.position = position;
-        RuntimeVisuals.CreateBox("Body", position, new Vector3(3.4f, 1.5f, 6f), color, root.transform);
-        EmergencyVehicle vehicle = root.AddComponent<EmergencyVehicle>();
-        vehicle.IsFireTruck = fireTruck;
-
-        RuntimeVisuals.CreateBox("Cab", position + Vector3.up * 1.25f + Vector3.forward * 1.2f,
-            new Vector3(3.1f, 1.5f, 2.4f), color, root.transform);
-        RuntimeVisuals.CreateBox("Emergency Beacon", position + Vector3.up * 2.15f,
-            new Vector3(1.7f, 0.2f, 0.45f), fireTruck ? Color.blue : Color.red, root.transform);
-
-        if (fireTruck)
-        {
-            GameObject ladderObject = RuntimeVisuals.CreateBox("Animated Ladder",
-                position + Vector3.up * 2.2f - Vector3.forward * 0.5f,
-                new Vector3(0.55f, 0.22f, 3.5f), new Color(0.78f, 0.8f, 0.83f), root.transform);
-            vehicle.ladder = ladderObject.transform;
-            vehicle.waterStream = root.AddComponent<LineRenderer>();
-            vehicle.waterStream.enabled = false;
-            vehicle.waterStream.positionCount = 8;
-            vehicle.waterStream.startWidth = 0.16f;
-            vehicle.waterStream.endWidth = 0.05f;
-            vehicle.waterStream.material = RuntimeVisuals.CreateMaterial(Color.cyan, true);
-        }
-
-        vehicle.CreateHeadlights();
-        return vehicle;
+        this.alertDelay = alertDelay;
+        this.responseTime = responseTime;
+        this.suppressionTime = suppressionTime;
     }
 
-    public void SetDestination(Vector3 point)
+    internal VehicleStatus GetVehicle(int index) => vehicles[index];
+
+    internal void Dispatch(int index)
     {
-        destination = new Vector3(point.x, transform.position.y, point.z);
-        hasDestination = true;
-        rescuing = false;
-        if (waterStream != null) waterStream.enabled = false;
+        if (Status == Phase.Dispatch && vehicles[index] == VehicleStatus.Ready)
+            vehicles[index] = VehicleStatus.EnRoute;
     }
 
-    private void Update()
+    internal void Arrive(int index)
     {
-        if (hasDestination)
+        if (Status != Phase.Dispatch || vehicles[index] != VehicleStatus.EnRoute) return;
+
+        vehicles[index] = VehicleStatus.Arrived;
+        if (vehicles[0] == VehicleStatus.Arrived && vehicles[1] == VehicleStatus.Arrived)
+            Status = Phase.Suppressing;
+    }
+
+    internal void Block(int index)
+    {
+        if (Status != Phase.Dispatch || vehicles[index] != VehicleStatus.EnRoute) return;
+
+        vehicles[index] = VehicleStatus.Blocked;
+        Status = Phase.RouteBlocked;
+    }
+
+    internal void Advance(float deltaTime)
+    {
+        if (IsFinished) return;
+        if (Status == Phase.Waiting)
         {
-            Vector3 offset = destination - transform.position;
-            offset.y = 0f;
-            if (offset.magnitude <= 1.2f)
+            waiting += deltaTime;
+            if (waiting >= alertDelay)
             {
-                hasDestination = false;
-                EmergencyScenarioManager.Instance?.NotifyVehicleArrived(this);
+                Remaining = responseTime;
+                Status = Phase.Dispatch;
             }
-            else
-            {
-                Quaternion targetRotation = Quaternion.LookRotation(offset.normalized, Vector3.up);
-                transform.rotation = Quaternion.RotateTowards(transform.rotation, targetRotation, 130f * Time.deltaTime);
-                if (!HasVehicleAhead())
-                {
-                    transform.position += transform.forward * 14f * Time.deltaTime;
-                }
-            }
+            return;
         }
 
-        if (rescuing)
+        if (Status == Phase.Suppressing)
         {
-            AnimateRescue();
-        }
-    }
-
-    private bool HasVehicleAhead()
-    {
-        Vector3 origin = transform.position + Vector3.up * 0.7f + transform.forward * 2.4f;
-        int count = Physics.SphereCastNonAlloc(origin, 0.65f, transform.forward,
-            obstacleHits, 6f, ~0, QueryTriggerInteraction.Ignore);
-        for (int index = 0; index < count; index++)
-        {
-            Collider collider = obstacleHits[index].collider;
-            if (collider == null || collider.transform.IsChildOf(transform))
+            float timeToFinish = suppressionTime - suppressionProgress;
+            if (timeToFinish <= Remaining && timeToFinish <= deltaTime)
             {
-                continue;
+                Remaining -= timeToFinish;
+                Status = Phase.Succeeded;
+                return;
             }
 
-            if (collider.GetComponentInParent<DemoTrafficVehicle>() != null
-                || collider.GetComponentInParent<EmergencyVehicle>() != null)
-            {
-                return true;
-            }
+            suppressionProgress += deltaTime;
         }
 
-        return false;
-    }
-
-    public void BeginRescue(Vector3 target)
-    {
-        if (!IsFireTruck) return;
-        rescueTarget = target;
-        rescuing = true;
-        waterStream.enabled = true;
-    }
-
-    public void EndRescue()
-    {
-        rescuing = false;
-        if (waterStream != null) waterStream.enabled = false;
-        if (ladder != null) ladder.localScale = new Vector3(0.55f, 0.22f, 3.5f);
-    }
-
-    private void AnimateRescue()
-    {
-        if (ladder != null)
+        Remaining -= deltaTime;
+        if (Remaining <= 0f)
         {
-            float extension = 1f + Mathf.PingPong(Time.time * 0.45f, 0.25f);
-            ladder.localScale = new Vector3(0.55f, 0.22f, 5.5f * extension);
-            Vector3 targetDirection = rescueTarget - ladder.position;
-            if (targetDirection.sqrMagnitude > 0.1f)
-            {
-                ladder.rotation = Quaternion.Slerp(ladder.rotation,
-                    Quaternion.LookRotation(targetDirection.normalized), 4f * Time.deltaTime);
-            }
+            Remaining = 0f;
+            Status = Phase.TimedOut;
         }
-
-        if (waterStream != null)
-        {
-            Vector3 start = ladder != null ? ladder.position + ladder.forward * 2.5f : transform.position + Vector3.up * 2f;
-            for (int index = 0; index < waterStream.positionCount; index++)
-            {
-                float ratio = index / (float)(waterStream.positionCount - 1);
-                Vector3 point = Vector3.Lerp(start, rescueTarget, ratio);
-                point.y += Mathf.Sin(ratio * Mathf.PI) * 1.5f + Mathf.Sin(Time.time * 18f + index) * 0.08f;
-                waterStream.SetPosition(index, point);
-            }
-        }
-    }
-
-    private void CreateHeadlights()
-    {
-        headlights = new Light[2];
-        for (int index = 0; index < 2; index++)
-        {
-            GameObject lightObject = new GameObject("Vehicle Headlight");
-            lightObject.transform.SetParent(transform, false);
-            lightObject.transform.localPosition = new Vector3(index == 0 ? -1f : 1f, 0.45f, 3f);
-            lightObject.transform.localRotation = Quaternion.identity;
-            Light light = lightObject.AddComponent<Light>();
-            light.type = LightType.Spot;
-            light.range = 22f;
-            light.spotAngle = 42f;
-            light.intensity = 4f;
-            light.color = new Color(1f, 0.9f, 0.68f);
-            light.enabled = false;
-            headlights[index] = light;
-        }
-    }
-
-    public void SetNightLights(bool enabled)
-    {
-        if (headlights == null) return;
-        foreach (Light light in headlights) light.enabled = enabled;
-    }
-}
-
-public sealed class CitizenAgent : MonoBehaviour
-{
-    private Vector3 destination;
-
-    public static CitizenAgent Create(Vector3 door, Vector3 safeDirection)
-    {
-        GameObject citizenObject = GameObject.CreatePrimitive(PrimitiveType.Capsule);
-        citizenObject.name = "Evacuating Citizen";
-        citizenObject.transform.position = door + Vector3.up;
-        citizenObject.transform.localScale = new Vector3(0.55f, 1f, 0.55f);
-        Renderer renderer = citizenObject.GetComponent<Renderer>();
-        renderer.material = RuntimeVisuals.CreateMaterial(new Color(
-            UnityEngine.Random.Range(0.2f, 1f),
-            UnityEngine.Random.Range(0.2f, 1f),
-            UnityEngine.Random.Range(0.2f, 1f)));
-        CitizenAgent citizen = citizenObject.AddComponent<CitizenAgent>();
-        Vector3 direction = (safeDirection - door).normalized;
-        citizen.destination = door + direction * UnityEngine.Random.Range(10f, 18f)
-            + Vector3.Cross(Vector3.up, direction) * UnityEngine.Random.Range(-5f, 5f);
-        return citizen;
-    }
-
-    private void Update()
-    {
-        Vector3 offset = destination - transform.position;
-        offset.y = 0f;
-        if (offset.magnitude > 0.4f)
-        {
-            transform.rotation = Quaternion.Slerp(transform.rotation,
-                Quaternion.LookRotation(offset.normalized), 5f * Time.deltaTime);
-            transform.position += transform.forward * 2.2f * Time.deltaTime;
-        }
-    }
-}
-
-public sealed class PurpleGlassHazard : MonoBehaviour
-{
-    private Vector3 target;
-    private List<CitizenAgent> citizens;
-    private float fallSpeed;
-
-    public static void Create(Vector3 start, Vector3 groundTarget, List<CitizenAgent> citizenList)
-    {
-        GameObject glass = RuntimeVisuals.CreateBox("Falling Purple Glass", start,
-            new Vector3(3f, 2.2f, 0.16f), new Color(0.55f, 0.12f, 0.82f, 0.72f));
-        PurpleGlassHazard hazard = glass.AddComponent<PurpleGlassHazard>();
-        hazard.target = groundTarget + Vector3.up * 0.2f;
-        hazard.citizens = citizenList;
-    }
-
-    private void Update()
-    {
-        fallSpeed += 9.81f * Time.deltaTime;
-        transform.position = Vector3.MoveTowards(transform.position, target, fallSpeed * Time.deltaTime);
-        transform.Rotate(130f * Time.deltaTime, 75f * Time.deltaTime, 30f * Time.deltaTime);
-        if (Vector3.Distance(transform.position, target) < 0.25f)
-        {
-            BreakGlass();
-        }
-    }
-
-    private void BreakGlass()
-    {
-        CitizenAgent closest = null;
-        float closestDistance = 8f;
-        foreach (CitizenAgent citizen in citizens)
-        {
-            if (citizen == null) continue;
-            float distance = Vector3.Distance(citizen.transform.position, transform.position);
-            if (distance < closestDistance)
-            {
-                closest = citizen;
-                closestDistance = distance;
-            }
-        }
-
-        for (int index = 0; index < 7; index++)
-        {
-            Vector3 shardPosition = transform.position + UnityEngine.Random.insideUnitSphere * 1.4f;
-            GameObject shard = RuntimeVisuals.CreateBox("Purple Glass Shard", shardPosition,
-                new Vector3(0.25f, 0.08f, 0.45f), new Color(0.6f, 0.16f, 0.9f));
-            shard.transform.rotation = UnityEngine.Random.rotation;
-            Destroy(shard, 12f);
-        }
-
-        if (closest != null)
-        {
-            GameObject attachedShard = RuntimeVisuals.CreateBox("Glass Attached To Citizen",
-                closest.transform.position + Vector3.up * 0.8f,
-                new Vector3(0.28f, 0.1f, 0.5f), new Color(0.65f, 0.12f, 0.9f), closest.transform);
-            attachedShard.transform.localPosition = new Vector3(0.3f, 0.4f, 0.1f);
-        }
-
-        Destroy(gameObject);
-    }
-}
-
-public static class RuntimeVisuals
-{
-    public static GameObject CreateBox(
-        string objectName, Vector3 position, Vector3 scale, Color color, Transform parent = null)
-    {
-        GameObject box = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        box.name = objectName;
-        box.transform.position = position;
-        box.transform.localScale = scale;
-        if (parent != null) box.transform.SetParent(parent, true);
-        Renderer renderer = box.GetComponent<Renderer>();
-        renderer.material = CreateMaterial(color);
-        return box;
-    }
-
-    public static Material CreateMaterial(Color color, bool transparent = false)
-    {
-        Shader shader = transparent ? Shader.Find("Universal Render Pipeline/Particles/Unlit") : null;
-        if (shader == null) shader = Shader.Find("Universal Render Pipeline/Lit");
-        if (shader == null) shader = Shader.Find("Standard");
-        if (shader == null) shader = Shader.Find("Sprites/Default");
-        Material material = new Material(shader);
-        material.color = color;
-        if (material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", color);
-        if (transparent)
-        {
-            material.EnableKeyword("_EMISSION");
-            if (material.HasProperty("_EmissionColor")) material.SetColor("_EmissionColor", color * 2f);
-        }
-        return material;
-    }
-
-    public static ParticleSystem CreateParticleEffect(string effectName, Vector3 position, bool fire)
-    {
-        GameObject effectObject = new GameObject(effectName);
-        effectObject.transform.position = position;
-        ParticleSystem system = effectObject.AddComponent<ParticleSystem>();
-        ParticleSystem.MainModule main = system.main;
-        main.loop = true;
-        main.startLifetime = fire ? 1.4f : 4.5f;
-        main.startSpeed = fire ? 3f : 1.7f;
-        main.startSize = fire ? 1.5f : 2.7f;
-        main.startColor = fire
-            ? new ParticleSystem.MinMaxGradient(new Color(1f, 0.08f, 0f), new Color(1f, 0.75f, 0.05f))
-            : new ParticleSystem.MinMaxGradient(new Color(0.12f, 0.12f, 0.12f, 0.8f), new Color(0.48f, 0.48f, 0.48f, 0.45f));
-        main.simulationSpace = ParticleSystemSimulationSpace.World;
-        ParticleSystem.EmissionModule emission = system.emission;
-        emission.rateOverTime = fire ? 45f : 18f;
-        ParticleSystem.ShapeModule shape = system.shape;
-        shape.shapeType = ParticleSystemShapeType.Cone;
-        shape.radius = fire ? 1.3f : 1.8f;
-        shape.angle = fire ? 16f : 25f;
-        ParticleSystemRenderer particleRenderer = system.GetComponent<ParticleSystemRenderer>();
-        particleRenderer.material = CreateMaterial(fire ? new Color(1f, 0.22f, 0.02f) : Color.gray, true);
-        system.Play();
-        return system;
-    }
-
-    public static GameObject CreateTargetMarker(Vector3 position)
-    {
-        GameObject marker = new GameObject("Emergency Target Arrow");
-        marker.transform.position = position + Vector3.up * 5f;
-        CreateBox("Arrow Shaft", marker.transform.position, new Vector3(0.35f, 2.2f, 0.35f),
-            new Color(1f, 0.12f, 0.05f), marker.transform).transform.localPosition = Vector3.zero;
-        GameObject head = CreateBox("Arrow Head", marker.transform.position - Vector3.up * 1.25f,
-            new Vector3(1.3f, 0.45f, 1.3f), new Color(1f, 0.78f, 0.05f), marker.transform);
-        head.transform.localPosition = new Vector3(0f, -1.25f, 0f);
-        RemoveColliders(marker);
-        return marker;
-    }
-
-    public static void CreateClickMarker(Vector3 position, Color color)
-    {
-        GameObject marker = new GameObject("Click Route Arrow");
-        marker.transform.position = position + Vector3.up * 0.65f;
-        GameObject shaft = CreateBox("Small Arrow Shaft", marker.transform.position,
-            new Vector3(0.16f, 0.75f, 0.16f), color, marker.transform);
-        shaft.transform.localPosition = Vector3.zero;
-        GameObject head = CreateBox("Small Arrow Head", marker.transform.position - Vector3.up * 0.5f,
-            new Vector3(0.55f, 0.22f, 0.55f), color, marker.transform);
-        head.transform.localPosition = new Vector3(0f, -0.5f, 0f);
-        marker.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
-        RemoveColliders(marker);
-        UnityEngine.Object.Destroy(marker, 4f);
-    }
-
-    private static void RemoveColliders(GameObject root)
-    {
-        Collider[] colliders = root.GetComponentsInChildren<Collider>();
-        foreach (Collider collider in colliders) UnityEngine.Object.Destroy(collider);
     }
 }

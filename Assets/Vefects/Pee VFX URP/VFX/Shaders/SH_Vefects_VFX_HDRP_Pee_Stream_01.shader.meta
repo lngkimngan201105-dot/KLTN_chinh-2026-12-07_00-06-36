@@ -1,0 +1,16 @@
+fileFormatVersion: 2
+guid: 21fe27603c34ed44cbc83ddc85b61363
+AssetOrigin:
+  serializedVersion: 1
+  productId: 379234
+  packageName: Pee VFX - HDRP
+  packageVersion: 1.0
+  assetPath: Assets/Vefects/Pee VFX HDRP/VFX/Shaders/SH_Vefects_VFX_HDRP_Pee_Stream_01.shader
+  uploadId: 969910
+ShaderImporter:
+  externalObjects: {}
+  defaultTextures: []
+  nonModifiableTextures: []
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 

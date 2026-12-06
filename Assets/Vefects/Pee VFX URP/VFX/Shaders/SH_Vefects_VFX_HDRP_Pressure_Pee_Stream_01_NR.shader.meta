@@ -1,0 +1,21 @@
+fileFormatVersion: 2
+guid: e985fe71fcc703847be4233ed18444b0
+ShaderImporter:
+  externalObjects: {}
+  defaultTextures:
+  - _PressureTexture: {fileID: 2800000, guid: 684936b3d5f41c04aa4dabbba4eb0cb4, type: 3}
+  - _PressureDistortionTextureNormal: {fileID: 2800000, guid: fe426db6ff66e814ebcc9dafec308df1,
+      type: 3}
+  - _PressureTextureNormal: {fileID: 2800000, guid: d96e50eec907e1c428a285fb1124a713,
+      type: 3}
+  nonModifiableTextures: []
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 379234
+  packageName: Pee VFX - HDRP
+  packageVersion: 1.0
+  assetPath: Assets/Vefects/Pee VFX HDRP/VFX/Shaders/SH_Vefects_VFX_HDRP_Pressure_Pee_Stream_01_NR.shader
+  uploadId: 969910

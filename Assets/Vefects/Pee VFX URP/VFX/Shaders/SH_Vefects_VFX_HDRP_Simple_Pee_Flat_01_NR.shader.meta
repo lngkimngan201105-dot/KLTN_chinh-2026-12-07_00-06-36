@@ -1,0 +1,17 @@
+fileFormatVersion: 2
+guid: 5bd741705d192d541b2593d0e820c35e
+ShaderImporter:
+  externalObjects: {}
+  defaultTextures:
+  - _Texture: {instanceID: 0}
+  nonModifiableTextures: []
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 379234
+  packageName: Pee VFX - HDRP
+  packageVersion: 1.0
+  assetPath: Assets/Vefects/Pee VFX HDRP/VFX/Shaders/SH_Vefects_VFX_HDRP_Simple_Pee_Flat_01_NR.shader
+  uploadId: 969910

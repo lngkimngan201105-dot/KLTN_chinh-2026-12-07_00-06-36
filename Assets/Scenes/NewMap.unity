@@ -1148,9 +1148,9 @@ Camera:
     height: 1
   near clip plane: 0.3
   far clip plane: 1000
-  field of view: 60
-  orthographic: 1
-  orthographic size: 86
+  field of view: 55
+  orthographic: 0
+  orthographic size: 5
   m_Depth: -1
   m_CullingMask:
     serializedVersion: 2
@@ -20091,20 +20091,27 @@ MonoBehaviour:
   m_EditorClassIdentifier:
   mainCamera: {fileID: 120804608}
   fireAndSmokePrefab: {fileID: 8295591563862043295, guid: e01f2e62cf41a3449be2dade3b2c2d79, type: 3}
-  intervalSeconds: 20
+  fireTruckPrefab: {fileID: 787257008305991662, guid: 6fda6d14dbbf5c54fb01d830757a8d1f, type: 3}
+  firefighterPrefab: {fileID: 6483689578716951509, guid: b3efc8478dbf03340a73306a1320d8b3, type: 3}
+  nozzlePrefab: {fileID: 34234582965123317, guid: ca982f708bcfc1b49aeeef0443b2e575, type: 3}
+  waterJetPrefab: {fileID: 4870622194855686402, guid: 2c6d2b348fcfe854486685bb18c5b03c, type: 3}
+  intervalSeconds: 8
   effectScale: 2.4
+  evacuationSeconds: 3
+  suppressionSeconds: 7
+  truckSpeed: 8
   sites:
   - id: 1
     building: {fileID: 1499866690}
-    fireOffset: {x: 0, y: 57.65, z: -14.6}
+    fireOffset: {x: 0, y: 20.5, z: -14.6}
     labelOffset: {x: 0, y: 41, z: 0}
   - id: 2
     building: {fileID: 1911320115}
-    fireOffset: {x: 0, y: 57.65, z: -14.6}
+    fireOffset: {x: 0, y: 20.5, z: -14.6}
     labelOffset: {x: 0, y: 41, z: 0}
   - id: 3
     building: {fileID: 2079607850}
-    fireOffset: {x: 0, y: 57.65, z: -14.6}
+    fireOffset: {x: 0, y: 20.5, z: -14.6}
     labelOffset: {x: 0, y: 41, z: 0}
 --- !u!114 &1808000014
 MonoBehaviour:

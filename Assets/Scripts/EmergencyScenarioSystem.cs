@@ -21,7 +21,7 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
     [SerializeField] private Vector3 ambulanceStart;
     [SerializeField] private Vector3 ambulanceBay;
 
-    private readonly FireResponse response = new FireResponse(AlertDelay, ResponseTime, SuppressionTime);
+    private FireResponse response;
     private readonly Dictionary<Material, Material> convertedMaterials = new Dictionary<Material, Material>();
     private readonly RaycastHit[] obstacleHits = new RaycastHit[24];
 
@@ -29,6 +29,10 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
     private EmergencyVehicle ambulance;
     private Vector3 firePoint;
     private GameObject fireEffect;
+
+    internal GameObject SharedFireEffectPrefab => fireEffectPrefab;
+    internal GameObject SharedFireTruckPrefab => fireTruckPrefab;
+    internal GameObject SharedAmbulancePrefab => ambulancePrefab;
     private LineRenderer waterStream;
     private Material redMaterial;
     private Material blueMaterial;
@@ -67,6 +71,7 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
         ambulance = CreateVehicle("Xe cứu thương", ambulancePrefab, ambulanceStart, ambulanceBay, blueMaterial);
         waterStream = CreateLine("Vòi phun", blueMaterial, 12, 0.22f);
         waterStream.enabled = false;
+        RestartScenario();
     }
 
     private static bool ValidRoute(Vector3 start, Vector3 bay)
@@ -76,6 +81,8 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
 
     private void LateUpdate()
     {
+        if (response == null) return;
+
         float deltaTime = Time.deltaTime;
         FireResponse.Phase previousPhase = response.Status;
         response.Advance(deltaTime);
@@ -101,6 +108,13 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
             }
         }
 
+        if (response.Status == FireResponse.Phase.Decision)
+        {
+            if (Input.GetKeyDown(KeyCode.Alpha3)) response.SubmitAction(FireResponse.RescueAction.SecureArea);
+            if (Input.GetKeyDown(KeyCode.Alpha4)) response.SubmitAction(FireResponse.RescueAction.RescueVictims);
+            if (Input.GetKeyDown(KeyCode.Alpha5)) response.SubmitAction(FireResponse.RescueAction.SuppressFire);
+        }
+
         waterStream.enabled = response.Status == FireResponse.Phase.Suppressing;
         if (waterStream.enabled)
         {
@@ -114,8 +128,33 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
             if (response.Status == FireResponse.Phase.Succeeded)
             {
                 Destroy(fireEffect);
+                fireEffect = null;
             }
         }
+    }
+
+    private void RestartScenario()
+    {
+        if (fireEffect != null)
+        {
+            Destroy(fireEffect);
+            fireEffect = null;
+        }
+
+        response = new FireResponse(AlertDelay, ResponseTime, SuppressionTime);
+        ResetVehicle(fireTruck);
+        ResetVehicle(ambulance);
+        if (waterStream != null) waterStream.enabled = false;
+        Physics.SyncTransforms();
+    }
+
+    private static void ResetVehicle(EmergencyVehicle vehicle)
+    {
+        if (vehicle == null) return;
+        vehicle.BlockedFor = 0f;
+        vehicle.Marker.enabled = false;
+        if (vehicle.Body != null)
+            vehicle.Body.SetPositionAndRotation(vehicle.Start, vehicle.StartRotation);
     }
 
     private EmergencyVehicle CreateVehicle(
@@ -162,7 +201,7 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
         marker.SetPosition(2, ground + facing * new Vector3(1.45f, 0f, 2.6f));
         marker.SetPosition(3, ground + facing * new Vector3(1.45f, 0f, -2.6f));
         marker.enabled = false;
-        return new EmergencyVehicle(vehicle.transform, bay, marker);
+        return new EmergencyVehicle(vehicle.transform, start, facing, bay, marker);
     }
 
     private LineRenderer CreateLine(string label, Material material, int points, float width)
@@ -238,8 +277,10 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
 
     private void OnGUI()
     {
+        if (response == null) return;
+
         const float Width = 420f;
-        const float Height = 230f;
+        const float Height = 440f;
         float scale = Mathf.Min(1f, (Screen.width - 24f) / Width, (Screen.height - 24f) / Height);
         if (scale <= 0f) return;
 
@@ -250,13 +291,56 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
         GUILayout.BeginArea(new Rect(0f, 0f, Width, Height), GUI.skin.box);
         GUILayout.Label("ĐIỀU PHỐI CỨU HỘ · NEWMAP");
         GUILayout.Label(GetIncidentMessage());
-        GUILayout.Label("Bấm nút hoặc nhấn 1 / 2 để điều xe đến ô đỗ đã đánh dấu.");
-        DrawDispatchButton(0, "1  Xe cứu hỏa · ô đỏ");
-        DrawDispatchButton(1, "2  Xe cứu thương · ô xanh");
+
+        if (response.Status == FireResponse.Phase.Waiting || response.Status == FireResponse.Phase.Dispatch)
+        {
+            GUILayout.Label("Bấm nút hoặc nhấn 1 / 2 để điều xe đến ô đỗ đã đánh dấu.");
+            DrawDispatchButton(0, "1  Xe cứu hỏa · ô đỏ");
+            DrawDispatchButton(1, "2  Xe cứu thương · ô xanh");
+        }
+
+        if (response.Status == FireResponse.Phase.Decision)
+        {
+            GUILayout.Space(6f);
+            GUILayout.Label("CHỌN HÀNH ĐỘNG TIẾP THEO");
+            GUILayout.Label(response.CurrentObjective);
+            DrawActionButton(FireResponse.RescueAction.SecureArea, "3  Khoanh vùng khu vực nguy hiểm");
+            DrawActionButton(FireResponse.RescueAction.RescueVictims, "4  Sơ cứu và đưa người ra ngoài");
+            DrawActionButton(FireResponse.RescueAction.SuppressFire, "5  Triển khai dập lửa");
+            if (!string.IsNullOrEmpty(response.LastFeedback)) GUILayout.Label(response.LastFeedback);
+        }
+
+        GUILayout.Space(6f);
+        GUILayout.Label($"Người được hỗ trợ: {response.VictimsRescued}/{response.VictimsTotal}");
+        GUILayout.Label($"Điểm an toàn: {response.SafetyScore}/30 · Quyết định: {response.DecisionScore}/30");
+
+        if (response.IsFinished)
+        {
+            GUILayout.Space(6f);
+            GUILayout.Label($"KẾT QUẢ: {response.TotalScore}/100 · {response.StarText}");
+            GUILayout.Label($"Điểm thời gian: {response.TimeScore}/40 · Lựa chọn sai: {response.WrongDecisions}");
+            if (GUILayout.Button("CHƠI LẠI NHIỆM VỤ", GUILayout.Height(34f))) RestartScenario();
+            if (GUILayout.Button("THOÁT GAME", GUILayout.Height(30f))) QuitGame();
+        }
+
         GUILayout.Label("Số ca xử lý thành công: " + response.CompletedCount + "/1");
         GUILayout.EndArea();
 
         GUI.matrix = previousMatrix;
+    }
+
+    private void DrawActionButton(FireResponse.RescueAction action, string label)
+    {
+        if (GUILayout.Button(label, GUILayout.Height(30f))) response.SubmitAction(action);
+    }
+
+    private static void QuitGame()
+    {
+#if UNITY_EDITOR
+        UnityEditor.EditorApplication.isPlaying = false;
+#else
+        Application.Quit();
+#endif
     }
 
     private void DrawDispatchButton(int index, string label)
@@ -280,8 +364,10 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
                 return "Đang theo dõi thành phố…";
             case FireResponse.Phase.Dispatch:
                 return $"Phát hiện cháy tại Eco Building Grid · còn {Mathf.CeilToInt(response.Remaining)} giây";
+            case FireResponse.Phase.Decision:
+                return $"Hai xe đã đến hiện trường · còn {Mathf.CeilToInt(response.Remaining)} giây";
             case FireResponse.Phase.Suppressing:
-                return $"Hai xe đã đến. Đang dập lửa · còn {Mathf.CeilToInt(response.Remaining)} giây";
+                return $"Đang dập lửa · còn {Mathf.CeilToInt(response.Remaining)} giây";
             case FireResponse.Phase.Succeeded:
                 return "ĐÃ XỬ LÝ · Hai xe đã đến và hoàn tất dập lửa.";
             case FireResponse.Phase.TimedOut:
@@ -312,13 +398,17 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
     private sealed class EmergencyVehicle
     {
         public readonly Transform Body;
+        public readonly Vector3 Start;
+        public readonly Quaternion StartRotation;
         public readonly Vector3 Bay;
         public readonly LineRenderer Marker;
         public float BlockedFor;
 
-        public EmergencyVehicle(Transform body, Vector3 bay, LineRenderer marker)
+        public EmergencyVehicle(Transform body, Vector3 start, Quaternion startRotation, Vector3 bay, LineRenderer marker)
         {
             Body = body;
+            Start = start;
+            StartRotation = startRotation;
             Bay = bay;
             Marker = marker;
         }
@@ -328,8 +418,9 @@ public sealed class EmergencyScenarioSystem : MonoBehaviour
 // Tracks the incident independently of the scene and its frame-by-frame vehicle movement.
 internal sealed class FireResponse
 {
-    internal enum Phase { Waiting, Dispatch, Suppressing, Succeeded, TimedOut, RouteBlocked }
+    internal enum Phase { Waiting, Dispatch, Decision, Suppressing, Succeeded, TimedOut, RouteBlocked }
     internal enum VehicleStatus { Ready, EnRoute, Arrived, Blocked }
+    internal enum RescueAction { SecureArea, RescueVictims, SuppressFire }
 
     private readonly VehicleStatus[] vehicles = new VehicleStatus[2];
     private readonly float alertDelay;
@@ -337,11 +428,36 @@ internal sealed class FireResponse
     private readonly float suppressionTime;
     private float waiting;
     private float suppressionProgress;
+    private int nextAction;
 
     internal Phase Status { get; private set; }
     internal float Remaining { get; private set; }
+    internal int VictimsTotal { get; } = 4;
+    internal int VictimsRescued { get; private set; }
+    internal int SafetyScore { get; private set; } = 30;
+    internal int DecisionScore { get; private set; } = 30;
+    internal int WrongDecisions { get; private set; }
+    internal string LastFeedback { get; private set; }
     internal int CompletedCount => Status == Phase.Succeeded ? 1 : 0;
     internal bool IsFinished => Status == Phase.Succeeded || Status == Phase.TimedOut || Status == Phase.RouteBlocked;
+    internal int TimeScore => Status == Phase.Succeeded
+        ? Mathf.Clamp(Mathf.CeilToInt(Remaining / responseTime * 40f), 0, 40)
+        : 0;
+    internal int TotalScore => Status == Phase.Succeeded ? TimeScore + SafetyScore + DecisionScore : 0;
+    internal int Stars => Status != Phase.Succeeded ? 0 : TotalScore >= 90 ? 3 : TotalScore >= 70 ? 2 : 1;
+    internal string StarText => Stars == 0 ? "Chưa đạt" : new string('★', Stars) + new string('☆', 3 - Stars);
+    internal string CurrentObjective
+    {
+        get
+        {
+            switch (nextAction)
+            {
+                case 0: return "Ưu tiên bảo đảm hiện trường an toàn trước khi tiếp cận nạn nhân.";
+                case 1: return "Khu vực đã an toàn. Hãy sơ cứu và đưa 4 người ra ngoài.";
+                default: return "Nạn nhân đã an toàn. Có thể triển khai dập lửa.";
+            }
+        }
+    }
 
     internal FireResponse(float alertDelay, float responseTime, float suppressionTime)
     {
@@ -364,7 +480,10 @@ internal sealed class FireResponse
 
         vehicles[index] = VehicleStatus.Arrived;
         if (vehicles[0] == VehicleStatus.Arrived && vehicles[1] == VehicleStatus.Arrived)
-            Status = Phase.Suppressing;
+        {
+            Status = Phase.Decision;
+            LastFeedback = "Hai xe đã sẵn sàng. Hãy chọn hành động theo đúng thứ tự ưu tiên.";
+        }
     }
 
     internal void Block(int index)
@@ -373,6 +492,39 @@ internal sealed class FireResponse
 
         vehicles[index] = VehicleStatus.Blocked;
         Status = Phase.RouteBlocked;
+    }
+
+    internal bool SubmitAction(RescueAction action)
+    {
+        if (Status != Phase.Decision) return false;
+
+        if ((int)action != nextAction)
+        {
+            SafetyScore = Mathf.Max(0, SafetyScore - 5);
+            DecisionScore = Mathf.Max(0, DecisionScore - 10);
+            WrongDecisions++;
+            LastFeedback = "Lựa chọn chưa phù hợp: hãy ưu tiên mục tiêu đang được hướng dẫn.";
+            return false;
+        }
+
+        switch (action)
+        {
+            case RescueAction.SecureArea:
+                nextAction = 1;
+                LastFeedback = "Đã khoanh vùng hiện trường và thiết lập khu vực an toàn.";
+                break;
+            case RescueAction.RescueVictims:
+                VictimsRescued = VictimsTotal;
+                nextAction = 2;
+                LastFeedback = "Đã sơ cứu và đưa 4/4 người ra khu vực an toàn.";
+                break;
+            case RescueAction.SuppressFire:
+                Status = Phase.Suppressing;
+                LastFeedback = "Đã triển khai vòi phun. Đang dập lửa.";
+                break;
+        }
+
+        return true;
     }
 
     internal void Advance(float deltaTime)
